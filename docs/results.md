@@ -156,3 +156,30 @@ the reorder made the particle reads local but left the neighbour-list reads unco
 grows with scale (0.17 µs at 130k, 0.31 µs at 2.25M), which points at memory traffic rather than arithmetic.
 Next: transpose the list to `nbr[k*N + i]`, reorder once per frame instead of every substep, and give water
 fewer substeps than sand.
+
+## Run 7: Z-order cell hash and coalesced neighbour lists (2026-12-08)
+
+Same PC and setup. Commit 4b733ae, with `-Dgfp.profile=true`. Every job through the jobs tool with `--measure`,
+and each one ran alone.
+
+| Scene | Particles | Run 5 GPU ms | Run 6 GPU ms | Run 7 GPU ms | Run 7 vs run 5 |
+| --- | --- | --- | --- | --- | --- |
+| sandpile | 2,880 | 1.49 | 2.03 | 2.66 | 1.8× slower |
+| dambreak | 3,990 | 1.39 | 2.24 | 2.44 | 1.8× slower |
+| sandwater | 7,353 | 1.90 | 2.12 | 2.86 | 1.5× slower |
+| cave | 29,160 | 2.30 | 2.14 | 2.53 | 1.1× slower |
+| cave, scale 2 | 129,960 | 21.6 | 22.5 | 7.44 | 2.9× faster |
+| cave, scale 4 | 547,560 | 97.6 | 145.6 | 25.36 | 3.8× faster |
+| cave, scale 8 | 2,246,760 | 411.5 | 701.5 | 106.68 | 3.9× faster |
+
+GPU stages at scale 8 (ms per frame): predict + count + scan + scatter 2.94, reorder + neighbours 31.80,
+stabilise 2.95, solve 54.09, velocity + XSPH + finish 12.70. Physics measures unchanged (water worst 1.001,
+no penetration; sandpile 0.596 m against 0.611 m in run 5, within run-to-run spread).
+
+**Reading.** The run 6 slowdown came from the cell hash: a random hash put particles in random-cell order after
+the reorder, so each warp's neighbourhoods were spread over memory. A Morton (Z-order) hash keeps nearby cells
+nearby, and the neighbour lists are now stored `k*N + i` so a warp reads them coalesced. Cost is now close to
+linear in particle count, about 47 ns per particle per frame at 2.25M (was 180 ns in run 5), so an 8 ms slice
+holds about 170,000 moving particles. Small scenes pay a fixed ~2.4 ms, mostly per-dispatch overhead and the
+minimum 65,536-slot hash table; that matters little at game scale but could be trimmed. Next targets: the neighbour
+search (30%) and fewer water substeps.
