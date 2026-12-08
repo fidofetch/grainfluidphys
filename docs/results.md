@@ -29,3 +29,17 @@ What it shows so far:
 
 Known fixes made during this run: PBF's anti-clustering term was scaled for other units and exploded the
 dam break; MPM sand slid on the floor until boundary nodes within 0.3 dx of the surface got friction.
+
+## Run 2: scale test, cave at 4× particles (2026-12-08)
+
+Same machine, cave scene at `--scale 2`, 1.5 s simulated (the dig fires at 1 s).
+
+| Solver | Particles | Avg ms/frame | p95 ms/frame | Substeps/frame | Per particle per frame |
+| --- | --- | --- | --- | --- | --- |
+| A: MLS-MPM | 129,960 | 120.7 | 148.3 | 6.1 | 0.93 µs |
+| C: PBF + PBD grains | 129,960 | 381.1 | 416.4 | 3.0 | 2.93 µs |
+
+From 29k to 130k particles (4.5×), Path A's frame cost grew 2.7× and Path C's 4.1×. A gains from denser
+blocks; C's neighbour search does not. At this rate a 60 fps CPU budget of about 8 ms holds roughly 8,000
+active particles for A on 4 threads, so the CPU path is for small active zones and for checking the GPU path,
+not for the full 100 m zone.
