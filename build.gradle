@@ -43,6 +43,12 @@ tasks.register('bench', JavaExec) {
     classpath = sourceSets.main.runtimeClasspath
     mainClass = 'gfp.bench.Bench'
     jvmArgs = ['-Xmx4g']
+    // forward -Dgfp.* given to Gradle (for example -Dgfp.profile=true) to the benchmark JVM
+    systemProperties System.getProperties().findAll { k, v -> k.toString().startsWith('gfp.') }
+}
+
+tasks.named('run', JavaExec) {
+    systemProperties System.getProperties().findAll { k, v -> k.toString().startsWith('gfp.') }
 }
 
 test {
