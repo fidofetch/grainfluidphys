@@ -1,0 +1,52 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+group = 'gfp'
+version = '0.1.0'
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(21) }
+}
+
+repositories { mavenCentral() }
+
+def lwjglVersion = '3.3.6'
+def os = org.gradle.internal.os.OperatingSystem.current()
+def arch = System.getProperty('os.arch')
+def lwjglNatives = os.isWindows() ? 'natives-windows'
+        : os.isMacOsX() ? (arch.startsWith('aarch64') ? 'natives-macos-arm64' : 'natives-macos')
+        : (arch.startsWith('aarch64') ? 'natives-linux-arm64' : 'natives-linux')
+
+dependencies {
+    implementation "org.lwjgl:lwjgl:$lwjglVersion"
+    implementation "org.lwjgl:lwjgl-glfw:$lwjglVersion"
+    implementation "org.lwjgl:lwjgl-opengl:$lwjglVersion"
+    runtimeOnly "org.lwjgl:lwjgl:$lwjglVersion:$lwjglNatives"
+    runtimeOnly "org.lwjgl:lwjgl-glfw:$lwjglVersion:$lwjglNatives"
+    runtimeOnly "org.lwjgl:lwjgl-opengl:$lwjglVersion:$lwjglNatives"
+
+    testImplementation platform('org.junit:junit-bom:5.11.3')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+application {
+    mainClass = 'gfp.app.Viewer'
+    applicationDefaultJvmArgs = ['-Xmx4g']
+}
+
+tasks.register('bench', JavaExec) {
+    group = 'application'
+    description = 'Headless benchmark of both active-tier solvers. Pass args with --args="..."'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'gfp.bench.Bench'
+    jvmArgs = ['-Xmx4g']
+}
+
+test {
+    useJUnitPlatform()
+    maxHeapSize = '2g'
+    testLogging { events 'passed', 'failed'; exceptionFormat 'full' }
+}

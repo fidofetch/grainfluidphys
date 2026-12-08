@@ -1,0 +1,166 @@
+package gfp.scene;
+
+import gfp.sdf.SdfFn;
+import gfp.sdf.SdfGrid;
+import gfp.sim.Particles;
+import gfp.sim.SimParams;
+
+import java.util.List;
+import java.util.function.Function;
+
+/**
+ * The benchmark scenes. Each one targets a feature from the requirements list.
+ * All sizes in metres; particle spacing is half the 20 cm cell (10 cm).
+ * {@code scale} multiplies the horizontal size of the scene, so particle count grows with scale^2.
+ */
+public final class Scenes {
+    private Scenes() {}
+
+    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater");
+
+    public static Scene create(String name, float scale) {
+        return switch (name) {
+            case "dambreak" -> damBreak(scale);
+            case "sandpile" -> sandPile(scale);
+            case "cave" -> caveBreach(scale);
+            case "sandwater" -> sandWater(scale);
+            default -> throw new IllegalArgumentException("unknown scene " + name + ", expected one of " + NAMES);
+        };
+    }
+
+    private static final float SDF_H = 0.1f;
+
+    /** Classic dam break: water column collapses along a closed tank. Tests splash, waves, walls. */
+    static Scene damBreak(float scale) {
+        SimParams prm = new SimParams();
+        float L = 6f * scale, H = 3f, W = 2f * scale;
+        SdfFn solid = SdfFn.walls(0, 0, 0, L, H + 1, W);
+        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, H + 1.4f, W + 0.4f, SDF_H, solid);
+        Particles p = new Particles(1024);
+        p.fillBox(0.05f, 0.05f, 0.05f, 1.5f * scale, 1.6f, W - 0.05f, prm.spacing(), Particles.WATER, 1);
+        Scene s = new Scene("dambreak", "Water column collapses along a closed tank", world, p, prm, 3f);
+        s.metric("waterFrontX", (sc, q) -> {
+            float m = 0;
+            for (int i = 0; i < q.count; i++) m = Math.max(m, q.x[i]);
+            return m;
+        });
+        s.metric("waterTopY", (sc, q) -> percentileY(q, Particles.WATER, 0.99));
+        return s;
+    }
+
+    /** Sand column collapse on a flat floor. Tests granular friction: the measured repose angle should be near the friction angle. */
+    static Scene sandPile(float scale) {
+        SimParams prm = new SimParams();
+        float L = 5f * scale;
+        SdfFn solid = SdfFn.walls(0, 0, 0, L, 4, L);
+        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, 4.4f, L + 0.4f, SDF_H, solid);
+        Particles p = new Particles(1024);
+        float c = L / 2, r = 0.6f * scale;
+        p.fillBox(c - r, 0.02f, c - r, c + r, 2.0f, c + r, prm.spacing(), Particles.SAND, 2);
+        Scene s = new Scene("sandpile", "Sand column collapses into a pile on a flat floor", world, p, prm, 3f);
+        s.metric("reposeAngleDeg", (sc, q) -> reposeAngle(q, c, c));
+        s.metric("pileHeight", (sc, q) -> percentileY(q, Particles.SAND, 0.995));
+        return s;
+    }
+
+    /**
+     * A 1 m deep pool sits above a sealed cave. At t = 1 s a shaft is dug from the pool floor into the
+     * cave. Tests: dry cave below water, terrain edits, breach flooding, pressure-driven flow.
+     */
+    static Scene caveBreach(float scale) {
+        SimParams prm = new SimParams();
+        float L = 6f * scale;
+        float c = L / 2;
+        float groundTop = 3.6f, poolFloor = 2.6f, caveTop = 1.8f, caveBottom = 0.4f;
+        SdfFn box = SdfFn.walls(0, 0, 0, L, 5, L);
+        SdfFn ground = SdfFn.box(c, groundTop / 2 - 1, c, L, groundTop / 2 + 1, L);  // solid slab up to groundTop
+        SdfFn pool = SdfFn.box(c, (poolFloor + 5) / 2, c, c - 0.3f, (5 - poolFloor) / 2, c - 0.3f);
+        SdfFn cave = SdfFn.box(c, (caveTop + caveBottom) / 2, c, c - 0.8f, (caveTop - caveBottom) / 2, c - 0.8f);
+        SdfFn solid = box.or(ground.minus(pool).minus(cave));
+        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, 5.4f, L + 0.4f, SDF_H, solid);
+        Particles p = new Particles(1024);
+        p.fillBox(0.32f, poolFloor + 0.02f, 0.32f, L - 0.32f, poolFloor + 1.0f, L - 0.32f, prm.spacing(), Particles.WATER, 3);
+        Scene s = new Scene("cave", "Pool above a sealed cave; a shaft is dug at t = 1 s", world, p, prm, 4f);
+        s.event(1.0f, "dig shaft into cave", () -> world.carve(SdfFn.cylinderY(c, c, 0.35f, caveTop - 0.2f, poolFloor + 0.1f)));
+        s.metric("waterInCaveFrac", (sc, q) -> {
+            int in = 0, n = 0;
+            for (int i = 0; i < q.count; i++) {
+                if (q.mat[i] != Particles.WATER) continue;
+                n++;
+                if (q.y[i] < caveTop + 0.05f) in++;
+            }
+            return n == 0 ? 0 : (double) in / n;
+        });
+        return s;
+    }
+
+    /** Water dam break into a sand bank. Tests two-way sand-water coupling, erosion and the faked wet sand. */
+    static Scene sandWater(float scale) {
+        SimParams prm = new SimParams();
+        float L = 6f * scale, W = 2f * scale;
+        SdfFn solid = SdfFn.walls(0, 0, 0, L, 4, W);
+        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, 4.4f, W + 0.4f, SDF_H, solid);
+        Particles p = new Particles(1024);
+        p.fillBox(0.05f, 0.05f, 0.05f, 1.4f * scale, 1.6f, W - 0.05f, prm.spacing(), Particles.WATER, 4);
+        p.fillBox(L - 2.4f * scale, 0.02f, 0.05f, L - 0.05f, 0.8f, W - 0.05f, prm.spacing(), Particles.SAND, 5);
+        Scene s = new Scene("sandwater", "Water surge hits a sand bank", world, p, prm, 3f);
+        float bankStart = L - 2.4f * scale;
+        s.metric("sandMovedFrac", (sc, q) -> {
+            int moved = 0, n = 0;
+            for (int i = 0; i < q.count; i++) {
+                if (q.mat[i] != Particles.SAND) continue;
+                n++;
+                if (q.x[i] < bankStart - 0.1f) moved++;
+            }
+            return n == 0 ? 0 : (double) moved / n;
+        });
+        s.metric("sandTopY", (sc, q) -> percentileY(q, Particles.SAND, 0.99));
+        return s;
+    }
+
+    // ----------------------------------------------------------------- helpers
+
+    static double percentileY(Particles q, byte mat, double pct) {
+        float[] ys = new float[q.count];
+        int n = 0;
+        for (int i = 0; i < q.count; i++) if (q.mat[i] == mat) ys[n++] = q.y[i];
+        if (n == 0) return 0;
+        java.util.Arrays.sort(ys, 0, n);
+        return ys[Math.min(n - 1, (int) (pct * n))];
+    }
+
+    /**
+     * Repose angle of a pile centred at (cx, cz): fits the slope of surface height against radius over
+     * the middle of the pile's flank (25% to 75% of its radius), from the highest particle in each ring.
+     */
+    static double reposeAngle(Particles q, float cx, float cz) {
+        int rings = 40;
+        float maxR = 0;
+        for (int i = 0; i < q.count; i++) {
+            float dx = q.x[i] - cx, dz = q.z[i] - cz;
+            maxR = Math.max(maxR, (float) Math.sqrt(dx * dx + dz * dz));
+        }
+        if (maxR <= 0) return 0;
+        float[] top = new float[rings];
+        for (int i = 0; i < q.count; i++) {
+            float dx = q.x[i] - cx, dz = q.z[i] - cz;
+            int r = (int) (Math.sqrt(dx * dx + dz * dz) / maxR * (rings - 1));
+            top[r] = Math.max(top[r], q.y[i]);
+        }
+        // radius of the pile's edge: last ring still above one particle layer
+        int edge = rings - 1;
+        while (edge > 0 && top[edge] < 0.15f) edge--;
+        int a = edge / 4, b = (3 * edge) / 4;
+        if (b - a < 2) return 0;
+        // least-squares slope of top height against radius
+        double sx = 0, sy = 0, sxx = 0, sxy = 0; int n = 0;
+        for (int r = a; r <= b; r++) {
+            double rad = (r + 0.5) / (rings - 1) * maxR;
+            sx += rad; sy += top[r]; sxx += rad * rad; sxy += rad * top[r]; n++;
+        }
+        double slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+        return Math.toDegrees(Math.atan(Math.abs(slope)));
+    }
+
+    public static Function<Float, Scene> factory(String name) { return sc -> create(name, sc); }
+}

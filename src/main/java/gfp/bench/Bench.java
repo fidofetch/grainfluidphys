@@ -1,0 +1,112 @@
+package gfp.bench;
+
+import gfp.scene.Scene;
+import gfp.scene.Scenes;
+import gfp.sim.ActiveSolver;
+import gfp.sim.mpm.MlsMpmSolver;
+import gfp.sim.pbd.PbdSolver;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Headless side-by-side benchmark of the active-tier paths.
+ *
+ * Usage: gradle bench --args="--scenes dambreak,cave --solvers A,C --scale 1 --threads 0 --seconds 3"
+ * Writes a Markdown table to stdout and CSV to bench-results/.
+ */
+public final class Bench {
+    public static void main(String[] args) throws IOException {
+        List<String> scenes = new ArrayList<>(Scenes.NAMES);
+        List<String> solvers = List.of("A", "C");
+        float scale = 1f;
+        int threads = 0;
+        float seconds = -1;
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "--scenes" -> scenes = Arrays.asList(args[++i].split(","));
+                case "--solvers" -> solvers = Arrays.asList(args[++i].split(","));
+                case "--scale" -> scale = Float.parseFloat(args[++i]);
+                case "--threads" -> threads = Integer.parseInt(args[++i]);
+                case "--seconds" -> seconds = Float.parseFloat(args[++i]);
+                default -> throw new IllegalArgumentException("unknown arg " + args[i]);
+            }
+        }
+        System.out.printf(Locale.ROOT, "CPU threads: %d, scale %.2f%n%n",
+                threads <= 0 ? Runtime.getRuntime().availableProcessors() : threads, scale);
+        StringBuilder csv = new StringBuilder("scene,solver,particles,frames,avgFrameMs,p95FrameMs,avgSubsteps,meanCompression,maxCompression,metrics\n");
+        System.out.println("| Scene | Solver | Particles | Avg ms/frame | p95 ms/frame | Substeps/frame | Water compression (mean / worst) | Final metrics |");
+        System.out.println("| --- | --- | --- | --- | --- | --- | --- | --- |");
+        for (String sceneName : scenes) {
+            for (String sv : solvers) {
+                Result r = run(sceneName, sv, scale, threads, seconds, true);
+                System.out.printf(Locale.ROOT, "| %s | %s | %d | %.1f | %.1f | %.1f | %.3f / %.3f | %s |%n",
+                        sceneName, r.solver, r.particles, r.avgMs, r.p95Ms, r.avgSubsteps, r.meanCompression, r.maxCompression, fmt(r.metrics));
+                csv.append(String.format(Locale.ROOT, "%s,%s,%d,%d,%.3f,%.3f,%.2f,%.4f,%.4f,\"%s\"%n",
+                        sceneName, r.solver, r.particles, r.frames, r.avgMs, r.p95Ms, r.avgSubsteps, r.meanCompression, r.maxCompression, fmt(r.metrics)));
+            }
+        }
+        Path out = Path.of("bench-results");
+        Files.createDirectories(out);
+        Path f = out.resolve("bench-" + System.currentTimeMillis() + ".csv");
+        Files.writeString(f, csv);
+        System.out.println("\nCSV: " + f.toAbsolutePath());
+    }
+
+    public static ActiveSolver solver(String id) {
+        return switch (id.toUpperCase(Locale.ROOT)) {
+            case "A" -> new MlsMpmSolver();
+            case "C" -> new PbdSolver();
+            default -> throw new IllegalArgumentException("solver must be A or C");
+        };
+    }
+
+    public record Result(String solver, int particles, int frames, double avgMs, double p95Ms, double avgSubsteps,
+                         double meanCompression, double maxCompression, Map<String, Double> metrics) {}
+
+    public static Result run(String sceneName, String solverId, float scale, int threads, float seconds, boolean log) {
+        Scene scene = Scenes.create(sceneName, scale);
+        scene.params.threads = threads;
+        ActiveSolver s = solver(solverId);
+        s.init(scene.particles, scene.world, scene.params);
+        float dur = seconds > 0 ? seconds : scene.duration;
+        int frames = Math.round(dur * 60);
+        float dt = 1f / 60f;
+        double[] ms = new double[frames];
+        double sub = 0, comp = 0, compMax = 0;
+        float t = 0;
+        for (int f = 0; f < frames; f++) {
+            for (String e : scene.fireEvents(t)) if (log) System.err.printf(Locale.ROOT, "  [%s/%s t=%.2f] %s%n", sceneName, solverId, t, e);
+            s.stepFrame(dt);
+            t += dt;
+            ms[f] = s.stats().frameMillis;
+            sub += s.stats().substeps;
+            comp += s.stats().waterCompression;
+            compMax = Math.max(compMax, s.stats().waterCompression);
+            if (!Double.isFinite(s.stats().maxSpeed)) throw new IllegalStateException(sceneName + "/" + solverId + " blew up at frame " + f);
+        }
+        // skip the first frames (JIT warm-up) for timing
+        int skip = Math.min(frames / 5, 30);
+        double[] timed = Arrays.copyOfRange(ms, skip, frames);
+        Arrays.sort(timed);
+        double avg = Arrays.stream(timed).average().orElse(0);
+        double p95 = timed.length == 0 ? 0 : timed[(int) (0.95 * (timed.length - 1))];
+        return new Result(s.name(), scene.particles.count, frames, avg, p95, sub / frames, comp / frames, compMax,
+                scene.measure(s.particles()));
+    }
+
+    static String fmt(Map<String, Double> m) {
+        StringBuilder b = new StringBuilder();
+        for (var e : m.entrySet()) {
+            if (b.length() > 0) b.append("; ");
+            b.append(e.getKey()).append('=').append(String.format(Locale.ROOT, "%.3f", e.getValue()));
+        }
+        return b.toString();
+    }
+}

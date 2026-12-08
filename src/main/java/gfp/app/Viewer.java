@@ -1,0 +1,299 @@
+package gfp.app;
+
+import gfp.bench.Bench;
+import gfp.scene.Scene;
+import gfp.scene.Scenes;
+import gfp.sdf.SdfGrid;
+import gfp.sim.ActiveSolver;
+import gfp.sim.Particles;
+import gfp.sim.mpm.MlsMpmSolver;
+import gfp.sim.pbd.PbdSolver;
+import org.lwjgl.BufferUtils;
+import org.lwjgl.glfw.GLFWErrorCallback;
+import org.lwjgl.opengl.GL;
+
+import java.nio.FloatBuffer;
+import java.util.Locale;
+
+import static org.lwjgl.glfw.GLFW.*;
+import static org.lwjgl.opengl.GL45C.*;
+
+/**
+ * Interactive viewer: the SDF world is ray-marched from a 3D texture, particles are drawn as sphere sprites.
+ *
+ * Keys: 1-4 scene, TAB switch solver (A / C), SPACE pause, E fire next scene event (dig the cave shaft),
+ * R reset, D dig at the look point, mouse drag to orbit, wheel to zoom.
+ * Args: [scene] [A|C] [scale]
+ */
+public final class Viewer {
+    private long win;
+    private int width = 1600, height = 900;
+    private int sdfProg, partProg, vao, vbo, sdfTex;
+    private int uploadedVersion = -1;
+    private FloatBuffer partBuf;
+
+    private String sceneName = "cave";
+    private String solverId = "A";
+    private float scale = 1f;
+    private Scene scene;
+    private ActiveSolver solver;
+    private boolean paused;
+    private float simTime;
+
+    // -Dgfp.screenshot=file.png [-Dgfp.screenshotFrame=N] saves frame N and exits (for docs and checks)
+    private final String shotPath = System.getProperty("gfp.screenshot");
+    private final int shotFrame = Integer.getInteger("gfp.screenshotFrame", 120);
+    private int frame;
+
+    private float yaw = 0.8f, pitch = 0.45f, dist = 10f;
+    private float tx, ty, tz;
+    private double lastX, lastY;
+    private boolean dragging;
+
+    public static void main(String[] args) {
+        Viewer v = new Viewer();
+        if (args.length > 0) v.sceneName = args[0];
+        if (args.length > 1) v.solverId = args[1];
+        if (args.length > 2) v.scale = Float.parseFloat(args[2]);
+        v.run();
+    }
+
+    private void run() {
+        GLFWErrorCallback.createPrint(System.err).set();
+        if (!glfwInit()) throw new IllegalStateException("GLFW init failed");
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        win = glfwCreateWindow(width, height, "grainfluidphys", 0, 0);
+        if (win == 0) throw new IllegalStateException("window creation failed (needs OpenGL 4.5)");
+        glfwMakeContextCurrent(win);
+        glfwSwapInterval(1);
+        GL.createCapabilities();
+        installInput();
+        initGl();
+        load();
+        while (!glfwWindowShouldClose(win)) {
+            if (!paused) {
+                for (String e : scene.fireEvents(simTime)) System.out.println("event: " + e);
+                solver.stepFrame(1f / 60f);
+                simTime += 1f / 60f;
+            }
+            draw();
+            ActiveSolver.Stats st = solver.stats();
+            glfwSetWindowTitle(win, String.format(Locale.ROOT, "%s | %s | %d particles | %.1f ms/frame | %d substeps | t=%.2f s%s",
+                    scene.name, solver.name(), solver.particles().count, st.frameMillis, st.substeps, simTime, paused ? " | paused" : ""));
+            if (shotPath != null && ++frame == shotFrame) { screenshot(shotPath); break; }
+            glfwSwapBuffers(win);
+            glfwPollEvents();
+        }
+        glfwTerminate();
+    }
+
+    private void load() {
+        scene = Scenes.create(sceneName, scale);
+        solver = Bench.solver(solverId);
+        solver.init(scene.particles, scene.world, scene.params);
+        simTime = 0;
+        SdfGrid w = scene.world;
+        tx = (w.ox + w.maxX()) / 2; ty = 1.5f; tz = (w.oz + w.maxZ()) / 2;
+        dist = Math.max(w.maxX() - w.ox, w.maxZ() - w.oz) * 1.3f;
+        uploadedVersion = -1;
+    }
+
+    private void installInput() {
+        glfwSetKeyCallback(win, (w, key, sc, action, mods) -> {
+            if (action != GLFW_PRESS) return;
+            switch (key) {
+                case GLFW_KEY_ESCAPE -> glfwSetWindowShouldClose(w, true);
+                case GLFW_KEY_SPACE -> paused = !paused;
+                case GLFW_KEY_TAB -> { solverId = solverId.equals("A") ? "C" : "A"; load(); }
+                case GLFW_KEY_R -> load();
+                case GLFW_KEY_E -> { String e = scene.fireNextEvent(); if (e != null) System.out.println("event: " + e); }
+                case GLFW_KEY_D -> scene.world.carve(gfp.sdf.SdfFn.sphere(tx, ty, tz, 0.6f));
+                case GLFW_KEY_1, GLFW_KEY_2, GLFW_KEY_3, GLFW_KEY_4 -> {
+                    sceneName = Scenes.NAMES.get(key - GLFW_KEY_1); load();
+                }
+                default -> {}
+            }
+        });
+        glfwSetMouseButtonCallback(win, (w, b, action, mods) -> {
+            if (b == GLFW_MOUSE_BUTTON_LEFT) dragging = action == GLFW_PRESS;
+        });
+        glfwSetCursorPosCallback(win, (w, x, y) -> {
+            if (dragging) {
+                yaw += (float) (x - lastX) * 0.005f;
+                pitch = Math.max(-1.4f, Math.min(1.4f, pitch + (float) (y - lastY) * 0.005f));
+            }
+            lastX = x; lastY = y;
+        });
+        glfwSetScrollCallback(win, (w, dx, dy) -> dist = Math.max(1f, dist * (float) Math.pow(0.9, dy)));
+        glfwSetFramebufferSizeCallback(win, (w, fw, fh) -> { width = fw; height = fh; });
+    }
+
+    // ------------------------------------------------------------------ GL
+
+    private void initGl() {
+        sdfProg = program(Shaders.FULLSCREEN_VS, Shaders.SDF_FS);
+        partProg = program(Shaders.PARTICLE_VS, Shaders.PARTICLE_FS);
+        vao = glCreateVertexArrays();
+        vbo = glCreateBuffers();
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        glEnable(GL_DEPTH_TEST);
+        sdfTex = glCreateTextures(GL_TEXTURE_3D);
+    }
+
+    private void uploadSdf() {
+        SdfGrid w = scene.world;
+        if (w.version() == uploadedVersion) return;
+        glDeleteTextures(sdfTex);
+        sdfTex = glCreateTextures(GL_TEXTURE_3D);
+        glTextureStorage3D(sdfTex, 1, GL_R32F, w.nx, w.ny, w.nz);
+        FloatBuffer fb = BufferUtils.createFloatBuffer(w.d.length).put(w.d).flip();
+        glTextureSubImage3D(sdfTex, 0, 0, 0, 0, w.nx, w.ny, w.nz, GL_RED, GL_FLOAT, fb);
+        glTextureParameteri(sdfTex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(sdfTex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        uploadedVersion = w.version();
+    }
+
+    private void draw() {
+        uploadSdf();
+        glViewport(0, 0, width, height);
+        glClearColor(0.62f, 0.72f, 0.82f, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        float[] eye = {tx + dist * (float) (Math.cos(pitch) * Math.sin(yaw)), ty + dist * (float) Math.sin(pitch),
+                tz + dist * (float) (Math.cos(pitch) * Math.cos(yaw))};
+        float[] view = lookAt(eye, new float[]{tx, ty, tz});
+        float aspect = (float) width / height, fov = (float) Math.toRadians(55), near = 0.05f, far = 500f;
+        float[] proj = perspective(fov, aspect, near, far);
+        float[] vp = mul(proj, view);
+        float[] inv = invert(vp);
+
+        // terrain
+        SdfGrid w = scene.world;
+        glUseProgram(sdfProg);
+        glBindTextureUnit(0, sdfTex);
+        glUniformMatrix4fv(glGetUniformLocation(sdfProg, "uInvViewProj"), false, inv);
+        glUniformMatrix4fv(glGetUniformLocation(sdfProg, "uViewProj"), false, vp);
+        glUniform3f(glGetUniformLocation(sdfProg, "uEye"), eye[0], eye[1], eye[2]);
+        glUniform3f(glGetUniformLocation(sdfProg, "uOrigin"), w.ox, w.oy, w.oz);
+        glUniform3f(glGetUniformLocation(sdfProg, "uSize"), (w.nx - 1) * w.h, (w.ny - 1) * w.h, (w.nz - 1) * w.h);
+        glUniform3f(glGetUniformLocation(sdfProg, "uDims"), w.nx, w.ny, w.nz);
+        glBindVertexArray(vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // particles
+        Particles p = solver.particles();
+        if (partBuf == null || partBuf.capacity() < p.count * 4) partBuf = BufferUtils.createFloatBuffer(Math.max(1024, p.count * 8));
+        partBuf.clear();
+        for (int i = 0; i < p.count; i++) {
+            float m = p.mat[i];
+            if (m == Particles.SAND && isWet(i)) m = 2;
+            partBuf.put(p.x[i]).put(p.y[i]).put(p.z[i]).put(m);
+        }
+        partBuf.flip();
+        glNamedBufferData(vbo, partBuf, GL_STREAM_DRAW);
+        glVertexArrayVertexBuffer(vao, 0, vbo, 0, 16);
+        glEnableVertexArrayAttrib(vao, 0);
+        glVertexArrayAttribFormat(vao, 0, 4, GL_FLOAT, false, 0);
+        glVertexArrayAttribBinding(vao, 0, 0);
+        glUseProgram(partProg);
+        glUniformMatrix4fv(glGetUniformLocation(partProg, "uViewProj"), false, vp);
+        glUniformMatrix4fv(glGetUniformLocation(partProg, "uView"), false, view);
+        glUniform1f(glGetUniformLocation(partProg, "uRadius"), scene.params.spacing() * 0.6f);
+        glUniform1f(glGetUniformLocation(partProg, "uScale"), height / (2f * (float) Math.tan(fov / 2)));
+        glDrawArrays(GL_POINTS, 0, p.count);
+        glDisableVertexArrayAttrib(vao, 0);
+    }
+
+    private void screenshot(String path) {
+        java.nio.ByteBuffer px = BufferUtils.createByteBuffer(width * height * 4);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++) {
+                int i = ((height - 1 - y) * width + x) * 4;
+                img.setRGB(x, y, ((px.get(i) & 255) << 16) | ((px.get(i + 1) & 255) << 8) | (px.get(i + 2) & 255));
+            }
+        try { javax.imageio.ImageIO.write(img, "png", new java.io.File(path)); } catch (java.io.IOException e) { throw new RuntimeException(e); }
+        System.out.println("screenshot: " + path);
+    }
+
+    private boolean isWet(int i) {
+        if (solver instanceof MlsMpmSolver m) return m.isWet(i);
+        if (solver instanceof PbdSolver c) return c.isWet(i);
+        return false;
+    }
+
+    private static int program(String vs, String fs) {
+        int v = shader(GL_VERTEX_SHADER, vs), f = shader(GL_FRAGMENT_SHADER, fs);
+        int p = glCreateProgram();
+        glAttachShader(p, v); glAttachShader(p, f); glLinkProgram(p);
+        if (glGetProgrami(p, GL_LINK_STATUS) == 0) throw new IllegalStateException(glGetProgramInfoLog(p));
+        return p;
+    }
+
+    private static int shader(int type, String src) {
+        int s = glCreateShader(type);
+        glShaderSource(s, src); glCompileShader(s);
+        if (glGetShaderi(s, GL_COMPILE_STATUS) == 0) throw new IllegalStateException(glGetShaderInfoLog(s));
+        return s;
+    }
+
+    // ------------------------------------------------------------------ column-major 4x4 math
+
+    private static float[] lookAt(float[] eye, float[] at) {
+        float fx = at[0] - eye[0], fy = at[1] - eye[1], fz = at[2] - eye[2];
+        float fl = (float) Math.sqrt(fx * fx + fy * fy + fz * fz); fx /= fl; fy /= fl; fz /= fl;
+        float sx = fy * 0 - fz * 1, sy = fz * 0 - fx * 0, sz = fx * 1 - fy * 0;
+        float sl = (float) Math.sqrt(sx * sx + sy * sy + sz * sz); sx /= sl; sy /= sl; sz /= sl;
+        float ux = sy * fz - sz * fy, uy = sz * fx - sx * fz, uz = sx * fy - sy * fx;
+        return new float[]{sx, ux, -fx, 0, sy, uy, -fy, 0, sz, uz, -fz, 0,
+                -(sx * eye[0] + sy * eye[1] + sz * eye[2]), -(ux * eye[0] + uy * eye[1] + uz * eye[2]), fx * eye[0] + fy * eye[1] + fz * eye[2], 1};
+    }
+
+    private static float[] perspective(float fov, float aspect, float n, float f) {
+        float t = (float) (1 / Math.tan(fov / 2));
+        return new float[]{t / aspect, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0};
+    }
+
+    private static float[] mul(float[] a, float[] b) {
+        float[] r = new float[16];
+        for (int c = 0; c < 4; c++)
+            for (int rr = 0; rr < 4; rr++) {
+                float s = 0;
+                for (int k = 0; k < 4; k++) s += a[k * 4 + rr] * b[c * 4 + k];
+                r[c * 4 + rr] = s;
+            }
+        return r;
+    }
+
+    private static float[] invert(float[] m) {
+        double[] a = new double[16];
+        for (int i = 0; i < 16; i++) a[i] = m[i];
+        double[] inv = new double[16];
+        inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+        inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+        inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+        inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+        inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+        inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+        inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+        inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+        inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+        inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+        inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+        inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+        inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+        inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+        inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+        inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+        double det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+        float[] r = new float[16];
+        for (int i = 0; i < 16; i++) r[i] = (float) (inv[i] / det);
+        return r;
+    }
+}
