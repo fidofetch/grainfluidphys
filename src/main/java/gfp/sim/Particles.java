@@ -52,8 +52,16 @@ public final class Particles {
 
     /** Fills an axis-aligned box with particles on a jittered lattice of the given spacing. */
     public void fillBox(float x0, float y0, float z0, float x1, float y1, float z1, float spacing, byte material, long seed) {
+        fillBox(x0, y0, z0, x1, y1, z1, spacing, material, seed, material == SAND ? 0.4f : 0.1f);
+    }
+
+    /**
+     * As above with jitter as a fraction of spacing. Sand gets a loose random packing (0.4): a perfect lattice
+     * of frictional spheres stacks into a column that stands on its own, which real sand does not.
+     */
+    public void fillBox(float x0, float y0, float z0, float x1, float y1, float z1, float spacing, byte material, long seed, float jitterFrac) {
         java.util.Random rnd = new java.util.Random(seed);
-        float jitter = spacing * 0.1f;
+        float jitter = spacing * jitterFrac;
         for (float pz = z0 + spacing / 2; pz < z1; pz += spacing)
             for (float py = y0 + spacing / 2; py < y1; py += spacing)
                 for (float px = x0 + spacing / 2; px < x1; px += spacing)

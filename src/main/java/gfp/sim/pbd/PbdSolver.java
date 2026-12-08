@@ -33,6 +33,9 @@ public final class PbdSolver implements ActiveSolver {
     private float[] lambda, density;
     private float[] dX, dY, dZ;      // per-iteration corrections
     private boolean[] wet;
+    private int[] slow;               // consecutive slow substeps (sleeping)
+    private float[] shock;            // per-particle inverse-mass scale from height (shock propagation)
+    private float[] sx, sy, sz;       // stabilisation corrections
 
     @Override public String name() { return "C: PBF + PBD grains"; }
 
@@ -78,6 +81,62 @@ public final class PbdSolver implements ActiveSolver {
         lambda = new float[n]; density = new float[n];
         dX = new float[n]; dY = new float[n]; dZ = new float[n];
         wet = new boolean[n];
+        shock = new float[n];
+        slow = new int[n];
+        sx = new float[n]; sy = new float[n]; sz = new float[n];
+    }
+
+    /** Inverse-mass scale exp(-k h), with h the height against gravity relative to the lowest particle. */
+    private void computeHeights() {
+        float[] gv = new float[3];
+        prm.gravityAt(p.x[0], p.y[0], p.z[0], gv);
+        float gl = (float) Math.sqrt(gv[0] * gv[0] + gv[1] * gv[1] + gv[2] * gv[2]);
+        final float ux = -gv[0] / gl, uy = -gv[1] / gl, uz = -gv[2] / gl;   // "up"
+        float lowest = Float.MAX_VALUE;
+        for (int i = 0; i < p.count; i++) lowest = Math.min(lowest, p.x[i] * ux + p.y[i] * uy + p.z[i] * uz);
+        final float base = lowest, k = prm.pbdShockK;
+        par.forRange(p.count, (lo, hi) -> {
+            for (int i = lo; i < hi; i++) shock[i] = (float) Math.exp(k * (p.x[i] * ux + p.y[i] * uy + p.z[i] * uz - base));
+        });
+    }
+
+    /** One Jacobi pass of sand contact projection on the start-of-step positions, applied to both x and x*. */
+    private void stabilize() {
+        final float rest = s;
+        par.forRange(p.count, (lo, hi) -> {
+            float[] nrm = new float[3];
+            for (int i = lo; i < hi; i++) {
+                sx[i] = 0; sy[i] = 0; sz[i] = 0;
+                if (p.mat[i] != Particles.SAND) continue;
+                float ax = 0, ay = 0, az = 0; int cnt = 0;
+                int base = i * HashGrid.CAP, c = hash.nbrCount[i];
+                for (int k = 0; k < c; k++) {
+                    int j = hash.nbr[base + k];
+                    if (p.mat[j] != Particles.SAND) continue;
+                    float dx = p.x[i] - p.x[j], dy = p.y[i] - p.y[j], dz = p.z[i] - p.z[j];
+                    float r = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    if (r >= rest || r < 1e-9f) continue;
+                    float mi = shock[i], mj = shock[j];
+                    float f = (rest - r) * mi / (mi + mj) / r;
+                    ax += f * dx; ay += f * dy; az += f * dz; cnt++;
+                }
+                if (cnt > 0) { float sc = Math.min(1f, 1.5f / cnt); ax *= sc; ay *= sc; az *= sc; }
+                float x = p.x[i] + ax, y = p.y[i] + ay, z = p.z[i] + az;
+                float f = world.sample(x, y, z);
+                if (f < radius * 4) {
+                    float gm = world.gradient(x, y, z, nrm);
+                    float phi = f / gm - radius;
+                    if (phi < 0) { ax -= phi * nrm[0]; ay -= phi * nrm[1]; az -= phi * nrm[2]; }
+                }
+                sx[i] = ax; sy[i] = ay; sz[i] = az;
+            }
+        });
+        par.forRange(p.count, (lo, hi) -> {
+            for (int i = lo; i < hi; i++) {
+                p.x[i] += sx[i]; p.y[i] += sy[i]; p.z[i] += sz[i];
+                px[i] += sx[i]; py[i] += sy[i]; pz[i] += sz[i];
+            }
+        });
     }
 
     private float poly6(float r2) {
@@ -129,6 +188,10 @@ public final class PbdSolver implements ActiveSolver {
         });
         hash.build(px, py, pz, n, h, par);
         markWet();
+        computeHeights();
+        // pre-stabilisation (Macklin et al. 2014, 5.2): resolve overlap that already exists at the start of
+        // the step on both current and predicted positions, so it is not turned into velocity (jitter, creep)
+        for (int it = 0; it < 2; it++) stabilize();
         for (int it = 0; it < prm.pbdIterations; it++) {
             computeLambda();
             computeCorrections();
@@ -143,6 +206,19 @@ public final class PbdSolver implements ActiveSolver {
             }
         });
         xsph(0.02f);
+        // sleeping: sand that has stayed slower than the threshold for a while is held still. The time
+        // condition keeps particles that are just starting to fall (|v| = g dt after one substep) awake.
+        final float sleep2 = prm.pbdSleepVelocity * prm.pbdSleepVelocity;
+        final int needSteps = Math.max(2, Math.round(prm.pbdSleepTime / dt));
+        par.forRange(n, (lo, hi) -> {
+            for (int i = lo; i < hi; i++) {
+                if (p.mat[i] != Particles.SAND) continue;
+                float v2 = p.vx[i] * p.vx[i] + p.vy[i] * p.vy[i] + p.vz[i] * p.vz[i];
+                if (v2 >= sleep2) { slow[i] = 0; continue; }
+                if (slow[i] < needSteps) { slow[i]++; continue; }
+                p.vx[i] = 0; p.vy[i] = 0; p.vz[i] = 0; px[i] = p.x[i]; py[i] = p.y[i]; pz[i] = p.z[i];
+            }
+        });
         System.arraycopy(px, 0, p.x, 0, n);
         System.arraycopy(py, 0, p.y, 0, n);
         System.arraycopy(pz, 0, p.z, 0, n);
@@ -226,7 +302,12 @@ public final class PbdSolver implements ActiveSolver {
                         float r = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
                         if (r < 1e-9f) continue;
                         float nx = dx / r, ny = dy / r, nz = dz / r;
-                        float wi = invMS / (invMS + (jSand ? invMS : invMW));
+                        float wi;
+                        if (jSand) {
+                            // shock propagation: lower particles act heavier, so piles stack in few iterations
+                            float mi = invMS * shock[i], mj = invMS * shock[j];
+                            wi = mi / (mi + mj);
+                        } else wi = invMS / (invMS + invMW);
                         if (r < rest) {
                             float pen = rest - r;
                             ax += wi * pen * nx; ay += wi * pen * ny; az += wi * pen * nz;

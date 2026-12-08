@@ -44,10 +44,16 @@ public final class SimParams {
     public int maxSubsteps = 64;
 
     // Path C
-    public int pbdSubsteps = 3;
+    public int pbdSubsteps = 4;
     public int pbdIterations = 4;
-    public float pbdStaticFriction = 0.7f;
-    public float pbdKineticFriction = 0.5f;
+    public float pbdStaticFriction = 0.3f;
+    public float pbdKineticFriction = 0.2f;
+    /** Sand slower than this (m/s) is held still for the substep. */
+    public float pbdSleepVelocity = 0.05f;
+    /** ... after staying that slow for this long (s). */
+    public float pbdSleepTime = 0.1f;
+    /** Shock propagation strength (1/m): inverse mass scales by exp(k * height). */
+    public float pbdShockK = 1.5f;
 
     /** Worker threads for the CPU path; 0 = all cores. */
     public int threads = 0;

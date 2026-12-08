@@ -43,3 +43,37 @@ From 29k to 130k particles (4.5×), Path A's frame cost grew 2.7× and Path C's 
 blocks; C's neighbour search does not. At this rate a 60 fps CPU budget of about 8 ms holds roughly 8,000
 active particles for A on 4 threads, so the CPU path is for small active zones and for checking the GPU path,
 not for the full 100 m zone.
+
+## Run 3: Path C sand fixed and made the main path (2026-12-08)
+
+Pick's review in the viewer: Path C (PBF) looks better everywhere except the sand pile, which slowly crept flat.
+Path A's particles keep their starting lattice (rows show), while Path C's jostle naturally. Decision: Path C is
+the main path; Path A stays as the accuracy reference for sand.
+
+Cause of the creep, measured over 15 s: the pile compacted layer by layer (top layer sank 5 cm in 4 s, bottom
+layer 1 mm), with bursts of a few hundred particles waking and sliding. Fixes, each from Macklin et al. 2014 or Flex:
+
+- **Pre-stabilisation:** overlap present at the start of a substep is projected out of both the current and
+  predicted positions, so it never becomes velocity.
+- **Shock propagation:** inverse mass scales by exp(1.5 h), so lower particles act heavier and piles hold in few
+  iterations.
+- **Sleeping with a time condition:** sand slower than 0.05 m/s for 0.1 s is held still. Without the time
+  condition, particles that had just started to fall (|v| = g dt) were frozen at higher substep counts.
+- **Loose random packing for sand** (jitter 0.4 spacing): a perfect lattice of frictional spheres stacks into a
+  column that stands on its own.
+- **Defaults:** 4 substeps (3 still crept), friction μs 0.3 and μk 0.2, chosen so the column settles at 0.63 m,
+  near Path A (0.57 m) and the rough 0.6 m estimate. Sphere packing interlocks, so PBD needs lower μ than tan φ.
+
+Pile height over time, column collapse, Path C after the fixes: 0.738 m at 2 s, 0.740 m at 4, 6, 8 and 10 s with
+the old friction (μs 0.7); 0.628 m at 2, 4 and 6 s with μs 0.3. Before the fixes it fell from 0.80 m to 0.49 m between
+3 s and 15 s.
+
+| Scene | Solver | Particles | Avg ms/frame | p95 ms/frame | Substeps/frame | Water compression (mean / worst) | Final metrics |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| dambreak | C | 3990 | 25.1 | 29.1 | 4.0 | 1.000 / 1.001 | waterFrontX=5.950; waterTopY=0.547 |
+| sandpile | C | 2880 | 18.9 | 21.6 | 4.0 | 1.000 / 1.000 | pileHeight=0.628 |
+| cave | C | 29160 | 142.1 | 165.9 | 4.0 | 1.001 / 1.001 | waterInCaveFrac=0.094 |
+| sandwater | C | 7353 | 44.7 | 49.7 | 4.0 | 1.000 / 1.001 | sandMovedFrac=0.008; sandTopY=0.697 |
+
+The extra substep and the stabilisation passes cost about 50% more per frame on the CPU. Water does not need the
+4th substep, so a later split (fewer substeps for water-only regions) can win most of that back.
