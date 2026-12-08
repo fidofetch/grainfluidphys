@@ -94,3 +94,37 @@ on the CPU), so the timings below say nothing about GPU speed; the point is that
 
 Sums run in a different order on the GPU, so runs diverge particle by particle but agree in every measure.
 Real GPU timings need Pick's PC: `./gradlew bench --args="--solvers C,CG"`.
+
+## Run 5: GPU timings on Pick's PC (2026-12-08)
+
+NVIDIA GeForce RTX 3080 Ti, driver 615.78.08, OpenGL 4.5; 16 CPU threads. Commit 4f5128d. Every run through
+the jobs tool with `--measure`, and each one ran alone.
+
+| Scene | Particles | CPU ms/frame (16 threads) | GPU ms/frame | Speed-up |
+| --- | --- | --- | --- | --- |
+| sandpile | 2,880 | 3.8 | 1.49 | 2.6× |
+| dambreak | 3,990 | 5.3 | 1.39 | 3.8× |
+| sandwater | 7,353 | 9.6 | 1.90 | 5.1× |
+| cave | 29,160 | 28.9 | 2.30 | 12.6× |
+| cave, scale 2 | 129,960 | - | 21.6 | - |
+| cave, scale 4 | 547,560 | - | 97.6 | - |
+| cave, scale 8 | 2,246,760 | - | 411.5 | - |
+
+GPU time is about 0.18 µs per particle per frame above ~100k particles (4 substeps × (2 stabilisation + 4
+solver iterations)). The GPU results match the CPU on every measure (for example cave water in cave 9.4% both,
+pile 0.611 m against 0.628 m). Water in the cave falls at larger scales only because the shaft stays 0.35 m wide
+while the pool grows, so less of the water has drained in the shorter runs.
+
+**What it means for the budget.** At 0.18 µs per particle, an 8 ms slice of a 60 fps frame holds about 45,000
+moving particles, well short of the 0.5 to 2 million the research estimated. Two things close that gap, in
+order of size:
+
+1. **Only moving material is simulated.** Sleeping sand and still water leave the active tier (the resting tier
+   and basin graph in the plan), so the budget is for what is moving near the player, not all material.
+2. **The kernels are not optimised yet.** No spatial reordering of particles (neighbour reads are scattered
+   across memory), 64-entry neighbour lists read 6 times per substep, sleeping particles still run every kernel,
+   and water runs the 4th substep that only sand needs. Published PBF implementations report several times
+   this throughput on similar hardware; the gap is the next milestone.
+
+Setup note: on Pick's PC, `./gradlew` needs JAVA_HOME (for example `~/.jdks/temurin-24.0.2`); Gradle then uses
+the Java 21 toolchain for the build.
