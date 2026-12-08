@@ -30,9 +30,9 @@ public final class GpuPbdSolver implements ActiveSolver {
     private int n, tableSize, blocks;
     private int sdfTex, sdfVersion = -1;
     private int ubo;
-    private final int[] ssbo = new int[13];
+    private final int[] ssbo = new int[16];
     private int pPredict, pClear, pCount, pScanLocal, pScanBlocks, pScanAdd, pScatter, pNbr,
-            pStab, pStabApply, pLambda, pCorrect, pApply, pVel, pXsph, pFinish;
+            pReorder, pStab, pStabApply, pLambda, pCorrect, pApply, pVel, pXsph, pFinish;
     private int timerQuery;
     private FloatBuffer readPos, readVel, readLam;
     private float rho0;
@@ -54,6 +54,7 @@ public final class GpuPbdSolver implements ActiveSolver {
         pScanBlocks = compile(PbdKernels.SCAN_BLOCKS);
         pScanAdd = compile(PbdKernels.SCAN_ADD);
         pScatter = compile(PbdKernels.SCATTER);
+        pReorder = compile(PbdKernels.REORDER);
         pNbr = compile(PbdKernels.NEIGHBOURS);
         pStab = compile(PbdKernels.STABILIZE);
         pStabApply = compile(PbdKernels.STABILIZE_APPLY);
@@ -65,7 +66,7 @@ public final class GpuPbdSolver implements ActiveSolver {
         pFinish = compile(PbdKernels.FINISH);
 
         long n4 = 16L * n;
-        long[] sizes = {n4, n4, n4, n4, 8L * n, 4L * tableSize, 4L * tableSize, 4L * n, 4L * n * NBR_CAP, 4L * n, 4L * n, 4L * Math.max(blocks, 1), 8L * n};
+        long[] sizes = {n4, n4, n4, n4, 8L * n, 4L * tableSize, 4L * tableSize, 4L * n, 4L * n * NBR_CAP, 4L * n, 4L * n, 4L * Math.max(blocks, 1), 8L * n, n4, n4, n4};
         for (int b = 0; b < ssbo.length; b++) {
             ssbo[b] = glCreateBuffers();
             glNamedBufferStorage(ssbo[b], sizes[b], GL_DYNAMIC_STORAGE_BIT);
@@ -83,6 +84,7 @@ public final class GpuPbdSolver implements ActiveSolver {
         glNamedBufferStorage(ubo, 160, GL_DYNAMIC_STORAGE_BIT);
         glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
         timerQuery = glGenQueries();
+        if (PROFILE) { stageQ = new int[6]; glGenQueries(stageQ); }
         readPos = BufferUtils.createFloatBuffer(4 * n);
         readVel = BufferUtils.createFloatBuffer(4 * n);
         readLam = BufferUtils.createFloatBuffer(2 * n);
@@ -172,7 +174,18 @@ public final class GpuPbdSolver implements ActiveSolver {
         float dt = frameDt / sub;
         uploadUniforms(dt);
         glBeginQuery(GL_TIME_ELAPSED, timerQuery);
-        for (int s = 0; s < sub; s++) substep();
+        for (int s = 0; s < sub; s++) {
+            substep();
+            if (PROFILE) {
+                long prev = glGetQueryObjecti64(stageQ[0], GL_QUERY_RESULT);
+                for (int k = 1; k <= 5; k++) {
+                    long t = glGetQueryObjecti64(stageQ[k], GL_QUERY_RESULT);
+                    stageMs[k - 1] += (t - prev) / 1e6;
+                    prev = t;
+                }
+            }
+        }
+        if (PROFILE) profiledFrames++;
         glEndQuery(GL_TIME_ELAPSED);
         readBack();
         stats.substeps = sub;
@@ -186,6 +199,7 @@ public final class GpuPbdSolver implements ActiveSolver {
     }
 
     private void substep() {
+        stage(0);
         run(pPredict, n);
         // neighbour search: count, scan, scatter, lists
         run(pClear, tableSize);
@@ -201,16 +215,44 @@ public final class GpuPbdSolver implements ActiveSolver {
         glDispatchCompute(blocks, 1, 1);
         barrier();
         run(pScatter, n);
+        stage(1);
+        run(pReorder, n);
+        // the reordered copies become the live buffers
+        for (int b = 0; b < 3; b++) { int t = ssbo[b]; ssbo[b] = ssbo[13 + b]; ssbo[13 + b] = t; }
+        for (int b = 0; b < 3; b++) { glBindBufferBase(GL_SHADER_STORAGE_BUFFER, b, ssbo[b]); glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 13 + b, ssbo[13 + b]); }
         run(pNbr, n);
+        stage(2);
         for (int it = 0; it < 2; it++) { run(pStab, n); run(pStabApply, n); }
+        stage(3);
         for (int it = 0; it < prm.pbdIterations; it++) {
             run(pLambda, n);
             run(pCorrect, n);
             run(pApply, n);
         }
+        stage(4);
         run(pVel, n);
         run(pXsph, n);
         run(pFinish, n);
+        stage(5);
+    }
+
+    // ---- optional per-stage GPU profile (-Dgfp.profile=true): timestamps between stages
+    private static final boolean PROFILE = Boolean.getBoolean("gfp.profile");
+    public static final String[] STAGES = {"predict+count+scan+scatter", "reorder+neighbours", "stabilise", "solve", "velocity+xsph+finish"};
+    private final double[] stageMs = new double[5];
+    private int[] stageQ;
+    private int profiledFrames;
+
+    private void stage(int k) {
+        if (!PROFILE) return;
+        glQueryCounter(stageQ[k], GL_TIMESTAMP);
+    }
+
+    /** Average GPU ms per frame for each stage, when profiling. */
+    public double[] stageMillis() {
+        double[] r = new double[5];
+        for (int k = 0; k < 5; k++) r[k] = profiledFrames == 0 ? 0 : stageMs[k] / profiledFrames;
+        return r;
     }
 
     private void run(int prog, int count) {
@@ -232,6 +274,7 @@ public final class GpuPbdSolver implements ActiveSolver {
         double sumRho = 0; int nw = 0;
         for (int i = 0; i < n; i++) {
             p.x[i] = readPos.get(4 * i); p.y[i] = readPos.get(4 * i + 1); p.z[i] = readPos.get(4 * i + 2);
+            p.mat[i] = (byte) Math.round(readPos.get(4 * i + 3));   // particles are reordered on the GPU
             float vx = readVel.get(4 * i), vy = readVel.get(4 * i + 1), vz = readVel.get(4 * i + 2);
             p.vx[i] = vx; p.vy[i] = vy; p.vz[i] = vz;
             vmax2 = Math.max(vmax2, vx * vx + vy * vy + vz * vz);

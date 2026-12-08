@@ -37,6 +37,9 @@ final class PbdKernels {
             layout(std430, binding = 10) buffer Flags { uint flags[]; };  // bit 0: wet sand
             layout(std430, binding = 11) buffer Blocks { uint blockSums[]; };
             layout(std430, binding = 12) buffer PHash { uvec2 pHash[]; }; // hash slot, offset in slot
+            layout(std430, binding = 13) buffer PosT  { vec4 posT[]; };   // reorder targets
+            layout(std430, binding = 14) buffer VelT  { vec4 velT[]; };
+            layout(std430, binding = 15) buffer PredT { vec4 predT[]; };
             layout(binding = 0) uniform sampler3D uSdf;
 
             #define N        u0.x
@@ -73,6 +76,9 @@ final class PbdKernels {
             float poly6(float r2) { float d = KH * KH - r2; return d > 0.0 ? k1.x * d * d * d : 0.0; }
             float spikyGrad(float r) { float d = KH - r; return d > 0.0 ? k1.y * d * d : 0.0; }
             bool isSand(uint i) { return pos[i].w > 0.5; }
+            // sand that has been still for the sleep time: it stays put and skips its own updates,
+            // but still acts as an obstacle for its neighbours
+            bool asleep(uint i) { return vel[i].w >= k4.y; }
             // shock propagation: share of a sand-sand correction taken by i, with inverse mass exp(k h).
             // Written as a logistic of the height difference so it never overflows on a planet.
             float shockShare(uint i, uint j) { return 1.0 / (1.0 + exp(k4.z * (pred[j].w - pred[i].w))); }
@@ -87,6 +93,7 @@ final class PbdKernels {
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
                 vec3 x = pos[i].xyz;
+                if (isSand(i) && asleep(i)) { vel[i].xyz = vec3(0); pred[i] = vec4(x, dot(x - sdfOrigin.xyz, upDir(x))); return; }
                 vec3 v = vel[i].xyz + DT * gravityAt(x);
                 vel[i].xyz = v;
                 // height relative to the SDF origin; only differences between neighbours matter
@@ -173,6 +180,20 @@ final class PbdKernels {
             }
             """);
 
+    /**
+     * Spatial reordering: copies particles into cell order (the counting-sort order), so neighbours sit
+     * next to each other in memory. After this, the sorted index of a particle is its index.
+     */
+    static final String REORDER = kernel("""
+            void main() {
+                uint k = gl_GlobalInvocationID.x; if (k >= N) return;
+                uint src = sorted[k];
+                posT[k] = pos[src];
+                velT[k] = vel[src];
+                predT[k] = pred[src];
+            }
+            """);
+
     /** Neighbour lists within the kernel radius, from predicted positions; also marks wet sand. */
     static final String NEIGHBOURS = kernel("""
             void main() {
@@ -180,7 +201,9 @@ final class PbdKernels {
                 vec3 xi = pred[i].xyz;
                 ivec3 ci = cellOf(xi);
                 uint count = 0u, base = i * CAP;
-                bool sandI = isSand(i), wet = false;
+                bool sandI = isSand(i), wet = false, disturbed = false;
+                bool sleeping = sandI && asleep(i);
+                float wake2 = 4.0 * k4.x * k4.x;
                 float r2max = KH * KH;
                 for (int dz = -1; dz <= 1; dz++)
                 for (int dy = -1; dy <= 1; dy++)
@@ -189,7 +212,7 @@ final class PbdKernels {
                     uint h = hashCell(q);
                     uint s0 = cellStart[h], s1 = s0 + cellCount[h];
                     for (uint s = s0; s < s1; s++) {
-                        uint j = sorted[s];
+                        uint j = s;          // particles are in cell order after REORDER
                         if (j == i) continue;
                         vec3 xj = pred[j].xyz;
                         if (cellOf(xj) != q) continue;
@@ -197,11 +220,17 @@ final class PbdKernels {
                         if (dot(d, d) < r2max && count < CAP) {
                             nbr[base + count++] = j;
                             if (sandI && !isSand(j)) wet = true;
+                            // a sleeping particle wakes when something moving touches it
+                            if (sleeping && dot(d, d) < SPACING * SPACING) {
+                                vec3 vj = vel[j].xyz;
+                                if (dot(vj, vj) > wake2) disturbed = true;
+                            }
                         }
                     }
                 }
                 nbrCount[i] = count;
                 flags[i] = wet ? 1u : 0u;
+                if (disturbed) vel[i].w = 0.0;
             }
             """);
 
@@ -210,7 +239,7 @@ final class PbdKernels {
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
                 vec3 a = vec3(0);
-                if (isSand(i)) {
+                if (isSand(i) && !asleep(i)) {
                     vec3 xi = pos[i].xyz;
                     uint base = i * CAP, c = nbrCount[i], cnt = 0u;
                     for (uint k = 0u; k < c; k++) {
@@ -289,6 +318,8 @@ final class PbdKernels {
                     }
                     float lim = 0.5 * SPACING, l = length(a);
                     if (l > lim) a *= lim / l;
+                } else if (asleep(i)) {
+                    a = vec3(0);
                 } else {
                     uint cnt = 0u;
                     bool wetI = (flags[i] & 1u) != 0u;
@@ -332,6 +363,7 @@ final class PbdKernels {
     static final String APPLY = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                if (isSand(i) && asleep(i)) { pred[i].xyz = pos[i].xyz; return; }
                 vec3 x = pred[i].xyz + delta[i].xyz;
                 float f = sdf(x);
                 if (f < RADIUS * 4.0) {

@@ -103,7 +103,15 @@ public final class Bench {
         Arrays.sort(timed);
         double avg = Arrays.stream(timed).average().orElse(0);
         double p95 = timed.length == 0 ? 0 : timed[(int) (0.95 * (timed.length - 1))];
-        if (s instanceof gfp.sim.gpu.GpuPbdSolver g) g.dispose();
+        if (s instanceof gfp.sim.gpu.GpuPbdSolver g) {
+            if (Boolean.getBoolean("gfp.profile")) {
+                double[] st = g.stageMillis();
+                StringBuilder b = new StringBuilder("  GPU stages (ms/frame):");
+                for (int k = 0; k < st.length; k++) b.append(String.format(Locale.ROOT, " %s %.2f;", gfp.sim.gpu.GpuPbdSolver.STAGES[k], st[k]));
+                System.err.println(b);
+            }
+            g.dispose();
+        }
         return new Result(s.name(), scene.particles.count, frames, avg, p95, gpu / Math.max(1, timed.length), sub / frames, comp / frames, compMax,
                 scene.measure(s.particles()));
     }
