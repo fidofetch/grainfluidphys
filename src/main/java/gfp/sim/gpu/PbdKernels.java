@@ -32,7 +32,7 @@ final class PbdKernels {
             layout(std430, binding = 5) buffer Cells { uint cellCount[]; };
             layout(std430, binding = 6) buffer Start { uint cellStart[]; };
             layout(std430, binding = 7) buffer Sorted { uint sorted[]; };
-            layout(std430, binding = 8) buffer Nbr   { uint nbr[]; };
+            layout(std430, binding = 8) buffer Nbr   { uint nbr[]; };    // transposed: k-th neighbour of i at k*N + i
             layout(std430, binding = 9) buffer NCnt  { uint nbrCount[]; };
             layout(std430, binding = 10) buffer Flags { uint flags[]; };  // bit 0: wet sand
             layout(std430, binding = 11) buffer Blocks { uint blockSums[]; };
@@ -72,7 +72,21 @@ final class PbdKernels {
             }
             vec3 upDir(vec3 p) { return -normalize(gravityAt(p)); }
             ivec3 cellOf(vec3 p) { return ivec3(floor(p / KH)); }
-            uint hashCell(ivec3 c) { return uint((c.x * 73856093) ^ (c.y * 19349663) ^ (c.z * 83492791)) & MASK; }
+            // Locality-preserving hash: the Morton (Z-order) code of the cell, 10 bits per axis, masked to the table.
+            // Counting sort then leaves particles in Z order, so a warp's neighbours share cache lines; cells that
+            // alias (far apart) are told apart by the cellOf check in the neighbour search.
+            uint spread3(uint v) {
+                v &= 1023u;
+                v = (v | (v << 16)) & 0x030000FFu;
+                v = (v | (v << 8))  & 0x0300F00Fu;
+                v = (v | (v << 4))  & 0x030C30C3u;
+                v = (v | (v << 2))  & 0x09249249u;
+                return v;
+            }
+            uint hashCell(ivec3 c) {
+                uvec3 u = uvec3(c + ivec3(1 << 20));
+                return (spread3(u.x) | (spread3(u.y) << 1) | (spread3(u.z) << 2)) & MASK;
+            }
             float poly6(float r2) { float d = KH * KH - r2; return d > 0.0 ? k1.x * d * d * d : 0.0; }
             float spikyGrad(float r) { float d = KH - r; return d > 0.0 ? k1.y * d * d : 0.0; }
             bool isSand(uint i) { return pos[i].w > 0.5; }
@@ -200,7 +214,7 @@ final class PbdKernels {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
                 vec3 xi = pred[i].xyz;
                 ivec3 ci = cellOf(xi);
-                uint count = 0u, base = i * CAP;
+                uint count = 0u;
                 bool sandI = isSand(i), wet = false, disturbed = false;
                 bool sleeping = sandI && asleep(i);
                 float wake2 = 4.0 * k4.x * k4.x;
@@ -218,7 +232,7 @@ final class PbdKernels {
                         if (cellOf(xj) != q) continue;
                         vec3 d = xj - xi;
                         if (dot(d, d) < r2max && count < CAP) {
-                            nbr[base + count++] = j;
+                            nbr[count * N + i] = j; count++;
                             if (sandI && !isSand(j)) wet = true;
                             // a sleeping particle wakes when something moving touches it
                             if (sleeping && dot(d, d) < SPACING * SPACING) {
@@ -241,9 +255,9 @@ final class PbdKernels {
                 vec3 a = vec3(0);
                 if (isSand(i) && !asleep(i)) {
                     vec3 xi = pos[i].xyz;
-                    uint base = i * CAP, c = nbrCount[i], cnt = 0u;
+                    uint c = nbrCount[i], cnt = 0u;
                     for (uint k = 0u; k < c; k++) {
-                        uint j = nbr[base + k];
+                        uint j = nbr[k * N + i];
                         if (!isSand(j)) continue;
                         vec3 d = xi - pos[j].xyz;
                         float r = length(d);
@@ -280,9 +294,9 @@ final class PbdKernels {
                 vec3 xi = pred[i].xyz;
                 float rho = k2.x, gsum = 0.0;
                 vec3 gi = vec3(0);
-                uint base = i * CAP, c = nbrCount[i];
+                uint c = nbrCount[i];
                 for (uint k = 0u; k < c; k++) {
-                    uint j = nbr[base + k];
+                    uint j = nbr[k * N + i];
                     vec3 d = xi - pred[j].xyz;
                     float r2 = dot(d, d);
                     rho += poly6(r2);
@@ -303,11 +317,11 @@ final class PbdKernels {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
                 vec3 xi = pred[i].xyz;
                 vec3 a = vec3(0);
-                uint base = i * CAP, c = nbrCount[i];
+                uint c = nbrCount[i];
                 if (!isSand(i)) {
                     float li = lamRho[i].x;
                     for (uint k = 0u; k < c; k++) {
-                        uint j = nbr[base + k];
+                        uint j = nbr[k * N + i];
                         vec3 d = xi - pred[j].xyz;
                         float r2 = dot(d, d), r = sqrt(r2);
                         if (r < 1e-9) continue;
@@ -327,7 +341,7 @@ final class PbdKernels {
                     vec3 dxi = xi - pos[i].xyz;
                     float invMS = k3.w;
                     for (uint k = 0u; k < c; k++) {
-                        uint j = nbr[base + k];
+                        uint j = nbr[k * N + i];
                         bool jSand = isSand(j);
                         float rest = jSand ? SPACING : 0.9 * SPACING;
                         vec3 d = xi - pred[j].xyz;
@@ -398,9 +412,9 @@ final class PbdKernels {
                 vec3 v = vel[i].xyz;
                 if (!isSand(i)) {
                     vec3 xi = pred[i].xyz, acc = vec3(0);
-                    uint base = i * CAP, c = nbrCount[i];
+                    uint c = nbrCount[i];
                     for (uint k = 0u; k < c; k++) {
-                        uint j = nbr[base + k];
+                        uint j = nbr[k * N + i];
                         if (isSand(j)) continue;
                         vec3 d = xi - pred[j].xyz;
                         acc += (vel[j].xyz - v) * (poly6(dot(d, d)) / k2.x);

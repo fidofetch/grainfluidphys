@@ -44,7 +44,7 @@ public final class GpuPbdSolver implements ActiveSolver {
     public void init(Particles particles, SdfGrid world, SimParams params) {
         this.p = particles; this.world = world; this.prm = params;
         n = p.count;
-        tableSize = Integer.highestOneBit(Math.max(n * 2, 1024) - 1) << 1;
+        tableSize = Integer.highestOneBit(Math.max(n * 2, 1 << 16) - 1) << 1;
         blocks = (tableSize + PbdKernels.SCAN_WG - 1) / PbdKernels.SCAN_WG;
 
         pPredict = compile(PbdKernels.PREDICT);
