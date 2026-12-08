@@ -77,3 +77,20 @@ the old friction (μs 0.7); 0.628 m at 2, 4 and 6 s with μs 0.3. Before the fix
 
 The extra substep and the stabilisation passes cost about 50% more per frame on the CPU. Water does not need the
 4th substep, so a later split (fewer substeps for water-only regions) can win most of that back.
+
+## Run 4: Path C on the GPU, checked against the CPU (2026-12-08)
+
+`gfp.sim.gpu.GpuPbdSolver`: the same step as OpenGL 4.5 compute (16 kernels per substep, hashed-grid neighbour
+search by atomic count, three-pass prefix scan and scatter). Run here on Mesa llvmpipe (a software GL that runs
+on the CPU), so the timings below say nothing about GPU speed; the point is that the kernels give the same physics.
+
+| Scene | CPU reference | GPU kernels |
+| --- | --- | --- |
+| sandpile: pile height | 0.628 m | 0.617 m |
+| dambreak: water top / front | 0.547 m / 5.950 m | 0.551 m / 5.950 m |
+| cave: water in cave 3 s after the dig | 9.4% | 9.5% |
+| sandwater: sand moved / sand top | 0.8% / 0.697 m | 0.6% / 0.694 m |
+| water compression, all scenes | ≤ 0.1% | ≤ 0.1% |
+
+Sums run in a different order on the GPU, so runs diverge particle by particle but agree in every measure.
+Real GPU timings need Pick's PC: `./gradlew bench --args="--solvers C,CG"`.

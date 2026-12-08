@@ -21,9 +21,9 @@ import static org.lwjgl.opengl.GL45C.*;
 /**
  * Interactive viewer: the SDF world is ray-marched from a 3D texture, particles are drawn as sphere sprites.
  *
- * Keys: 1-4 scene, TAB switch solver (A / C), SPACE pause, E fire next scene event (dig the cave shaft),
+ * Keys: 1-4 scene, TAB cycle solver (A, C, CG = C on the GPU), SPACE pause, E fire next scene event (dig the cave shaft),
  * R reset, D dig at the look point, mouse drag to orbit, wheel to zoom.
- * Args: [scene] [A|C] [scale]
+ * Args: [scene] [A|C|CG] [scale]
  */
 public final class Viewer {
     private long win;
@@ -90,6 +90,7 @@ public final class Viewer {
     }
 
     private void load() {
+        if (solver instanceof gfp.sim.gpu.GpuPbdSolver g) g.dispose();
         scene = Scenes.create(sceneName, scale);
         solver = Bench.solver(solverId);
         solver.init(scene.particles, scene.world, scene.params);
@@ -106,7 +107,7 @@ public final class Viewer {
             switch (key) {
                 case GLFW_KEY_ESCAPE -> glfwSetWindowShouldClose(w, true);
                 case GLFW_KEY_SPACE -> paused = !paused;
-                case GLFW_KEY_TAB -> { solverId = solverId.equals("A") ? "C" : "A"; load(); }
+                case GLFW_KEY_TAB -> { solverId = switch (solverId) { case "A" -> "C"; case "C" -> "CG"; default -> "A"; }; load(); }
                 case GLFW_KEY_R -> load();
                 case GLFW_KEY_E -> { String e = scene.fireNextEvent(); if (e != null) System.out.println("event: " + e); }
                 case GLFW_KEY_D -> scene.world.carve(gfp.sdf.SdfFn.sphere(tx, ty, tz, 0.6f));

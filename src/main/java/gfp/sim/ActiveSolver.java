@@ -24,6 +24,8 @@ public interface ActiveSolver {
     final class Stats {
         public int substeps;
         public double frameMillis;
+        /** GPU solvers: time the GPU spent on the frame's dispatches (timer query). 0 on the CPU. */
+        public double gpuMillis;
         /** Mean density ratio of water, rho / rho0 (1 = exactly incompressible; 1.01 = 1% compressed). */
         public double waterCompression;
         public double maxSpeed;

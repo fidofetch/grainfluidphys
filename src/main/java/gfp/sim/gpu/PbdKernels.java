@@ -1,0 +1,398 @@
+package gfp.sim.gpu;
+
+/**
+ * GLSL 4.50 compute kernels for Path C on the GPU. Each kernel mirrors one Jacobi pass of
+ * {@link gfp.sim.pbd.PbdSolver}; the CPU solver is the reference they are checked against.
+ */
+final class PbdKernels {
+    private PbdKernels() {}
+
+    static final int WG = 128;
+    static final int SCAN_WG = 1024;
+
+    static final String HEADER = """
+            #version 450
+            layout(std140, binding = 0) uniform Params {
+                vec4 sdfOrigin;   // xyz origin, w sample spacing
+                vec4 sdfDims;     // xyz sample counts
+                vec4 gravity;     // xyz flat gravity, w = 1 for radial
+                vec4 center;      // radial centre xyz, w = |g|
+                vec4 k0;          // kernel h, spacing s, particle radius, dt
+                vec4 k1;          // poly6K, spikyK, rho0, eps
+                vec4 k2;          // wSelf, scorrDen, scorrK, wet cohesion
+                vec4 k3;          // muS, muK, wall mu, inverse mass of sand (water = 1)
+                vec4 k4;          // sleep velocity, sleep substeps, shock k, unused
+                uvec4 u0;         // particle count, hash table mask, neighbour cap, table size
+            };
+            layout(std430, binding = 0) buffer Pos   { vec4 pos[]; };    // xyz, material (0 water, 1 sand)
+            layout(std430, binding = 1) buffer Vel   { vec4 vel[]; };    // xyz, slow substep count
+            layout(std430, binding = 2) buffer Pred  { vec4 pred[]; };   // xyz, height against gravity (shock propagation)
+            layout(std430, binding = 3) buffer Delta { vec4 delta[]; };  // per-pass correction / scratch velocity
+            layout(std430, binding = 4) buffer Lam   { vec2 lamRho[]; }; // lambda, density
+            layout(std430, binding = 5) buffer Cells { uint cellCount[]; };
+            layout(std430, binding = 6) buffer Start { uint cellStart[]; };
+            layout(std430, binding = 7) buffer Sorted { uint sorted[]; };
+            layout(std430, binding = 8) buffer Nbr   { uint nbr[]; };
+            layout(std430, binding = 9) buffer NCnt  { uint nbrCount[]; };
+            layout(std430, binding = 10) buffer Flags { uint flags[]; };  // bit 0: wet sand
+            layout(std430, binding = 11) buffer Blocks { uint blockSums[]; };
+            layout(std430, binding = 12) buffer PHash { uvec2 pHash[]; }; // hash slot, offset in slot
+            layout(binding = 0) uniform sampler3D uSdf;
+
+            #define N        u0.x
+            #define MASK     u0.y
+            #define CAP      u0.z
+            #define TABLE    u0.w
+            #define KH       k0.x
+            #define SPACING  k0.y
+            #define RADIUS   k0.z
+            #define DT       k0.w
+
+            float sdf(vec3 p) {
+                vec3 uvw = ((p - sdfOrigin.xyz) / sdfOrigin.w + 0.5) / sdfDims.xyz;
+                return texture(uSdf, uvw).r;
+            }
+            // outward normal in n, returns |grad f| (the field need not be an exact distance)
+            float sdfGrad(vec3 p, out vec3 n) {
+                float e = sdfOrigin.w * 0.5;
+                vec3 g = vec3(sdf(p + vec3(e, 0, 0)) - sdf(p - vec3(e, 0, 0)),
+                              sdf(p + vec3(0, e, 0)) - sdf(p - vec3(0, e, 0)),
+                              sdf(p + vec3(0, 0, e)) - sdf(p - vec3(0, 0, e)));
+                float l = length(g);
+                if (l < 1e-12) { n = vec3(0, 1, 0); return 1.0; }
+                n = g / l;
+                return l / (2.0 * e);
+            }
+            vec3 gravityAt(vec3 p) {
+                if (gravity.w < 0.5) return gravity.xyz;
+                return -normalize(p - center.xyz) * center.w;
+            }
+            vec3 upDir(vec3 p) { return -normalize(gravityAt(p)); }
+            ivec3 cellOf(vec3 p) { return ivec3(floor(p / KH)); }
+            uint hashCell(ivec3 c) { return uint((c.x * 73856093) ^ (c.y * 19349663) ^ (c.z * 83492791)) & MASK; }
+            float poly6(float r2) { float d = KH * KH - r2; return d > 0.0 ? k1.x * d * d * d : 0.0; }
+            float spikyGrad(float r) { float d = KH - r; return d > 0.0 ? k1.y * d * d : 0.0; }
+            bool isSand(uint i) { return pos[i].w > 0.5; }
+            // shock propagation: share of a sand-sand correction taken by i, with inverse mass exp(k h).
+            // Written as a logistic of the height difference so it never overflows on a planet.
+            float shockShare(uint i, uint j) { return 1.0 / (1.0 + exp(k4.z * (pred[j].w - pred[i].w))); }
+            """;
+
+    private static String kernel(String body) {
+        return HEADER + "layout(local_size_x = " + WG + ") in;\n" + body;
+    }
+
+    /** v += g dt, predicted position, shock scale. */
+    static final String PREDICT = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 x = pos[i].xyz;
+                vec3 v = vel[i].xyz + DT * gravityAt(x);
+                vel[i].xyz = v;
+                // height relative to the SDF origin; only differences between neighbours matter
+                pred[i] = vec4(x + DT * v, dot(x - sdfOrigin.xyz, upDir(x)));
+            }
+            """);
+
+    static final String CLEAR_CELLS = kernel("""
+            void main() { uint h = gl_GlobalInvocationID.x; if (h < TABLE) cellCount[h] = 0u; }
+            """);
+
+    static final String COUNT = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                uint h = hashCell(cellOf(pred[i].xyz));
+                uint off = atomicAdd(cellCount[h], 1u);
+                pHash[i] = uvec2(h, off);
+            }
+            """);
+
+    /** Exclusive scan of cellCount within blocks of 1024; block totals to blockSums. */
+    static final String SCAN_LOCAL = HEADER + """
+            layout(local_size_x = 1024) in;
+            shared uint tmp[1024];
+            void main() {
+                uint gid = gl_GlobalInvocationID.x, lid = gl_LocalInvocationID.x;
+                uint v = gid < TABLE ? cellCount[gid] : 0u;
+                tmp[lid] = v;
+                barrier();
+                for (uint o = 1u; o < 1024u; o <<= 1) {
+                    uint add = lid >= o ? tmp[lid - o] : 0u;
+                    barrier();
+                    tmp[lid] += add;
+                    barrier();
+                }
+                if (gid < TABLE) cellStart[gid] = tmp[lid] - v;
+                if (lid == 1023u) blockSums[gl_WorkGroupID.x] = tmp[1023];
+            }
+            """;
+
+    /** Exclusive scan of the block totals by one workgroup, chunk by chunk with a running carry. */
+    static final String SCAN_BLOCKS = HEADER + """
+            layout(local_size_x = 1024) in;
+            shared uint tmp[1024];
+            shared uint carry;
+            uniform uint uBlocks;
+            void main() {
+                uint lid = gl_LocalInvocationID.x;
+                if (lid == 0u) carry = 0u;
+                barrier();
+                for (uint base = 0u; base < uBlocks; base += 1024u) {
+                    uint idx = base + lid;
+                    uint v = idx < uBlocks ? blockSums[idx] : 0u;
+                    tmp[lid] = v;
+                    barrier();
+                    for (uint o = 1u; o < 1024u; o <<= 1) {
+                        uint add = lid >= o ? tmp[lid - o] : 0u;
+                        barrier();
+                        tmp[lid] += add;
+                        barrier();
+                    }
+                    uint c = carry;
+                    if (idx < uBlocks) blockSums[idx] = c + tmp[lid] - v;
+                    barrier();
+                    if (lid == 1023u) carry = c + tmp[1023];
+                    barrier();
+                }
+            }
+            """;
+
+    static final String SCAN_ADD = HEADER + """
+            layout(local_size_x = 1024) in;
+            void main() {
+                uint gid = gl_GlobalInvocationID.x;
+                if (gid < TABLE) cellStart[gid] += blockSums[gl_WorkGroupID.x];
+            }
+            """;
+
+    static final String SCATTER = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                uvec2 h = pHash[i];
+                sorted[cellStart[h.x] + h.y] = i;
+            }
+            """);
+
+    /** Neighbour lists within the kernel radius, from predicted positions; also marks wet sand. */
+    static final String NEIGHBOURS = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 xi = pred[i].xyz;
+                ivec3 ci = cellOf(xi);
+                uint count = 0u, base = i * CAP;
+                bool sandI = isSand(i), wet = false;
+                float r2max = KH * KH;
+                for (int dz = -1; dz <= 1; dz++)
+                for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    ivec3 q = ci + ivec3(dx, dy, dz);
+                    uint h = hashCell(q);
+                    uint s0 = cellStart[h], s1 = s0 + cellCount[h];
+                    for (uint s = s0; s < s1; s++) {
+                        uint j = sorted[s];
+                        if (j == i) continue;
+                        vec3 xj = pred[j].xyz;
+                        if (cellOf(xj) != q) continue;
+                        vec3 d = xj - xi;
+                        if (dot(d, d) < r2max && count < CAP) {
+                            nbr[base + count++] = j;
+                            if (sandI && !isSand(j)) wet = true;
+                        }
+                    }
+                }
+                nbrCount[i] = count;
+                flags[i] = wet ? 1u : 0u;
+            }
+            """);
+
+    /** Pre-stabilisation: sand overlap at the start of the step, projected out of x and x*. Writes delta. */
+    static final String STABILIZE = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 a = vec3(0);
+                if (isSand(i)) {
+                    vec3 xi = pos[i].xyz;
+                    uint base = i * CAP, c = nbrCount[i], cnt = 0u;
+                    for (uint k = 0u; k < c; k++) {
+                        uint j = nbr[base + k];
+                        if (!isSand(j)) continue;
+                        vec3 d = xi - pos[j].xyz;
+                        float r = length(d);
+                        if (r >= SPACING || r < 1e-9) continue;
+                        a += (SPACING - r) * shockShare(i, j) / r * d;
+                        cnt++;
+                    }
+                    if (cnt > 0u) a *= min(1.0, 1.5 / float(cnt));
+                    vec3 x = xi + a;
+                    float f = sdf(x);
+                    if (f < RADIUS * 4.0) {
+                        vec3 n; float gm = sdfGrad(x, n);
+                        float phi = f / gm - RADIUS;
+                        if (phi < 0.0) a -= phi * n;
+                    }
+                }
+                delta[i] = vec4(a, 0);
+            }
+            """);
+
+    static final String STABILIZE_APPLY = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 a = delta[i].xyz;
+                pos[i].xyz += a;
+                pred[i].xyz += a;
+            }
+            """);
+
+    static final String LAMBDA = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                if (isSand(i)) { lamRho[i] = vec2(0, 0); return; }
+                vec3 xi = pred[i].xyz;
+                float rho = k2.x, gsum = 0.0;
+                vec3 gi = vec3(0);
+                uint base = i * CAP, c = nbrCount[i];
+                for (uint k = 0u; k < c; k++) {
+                    uint j = nbr[base + k];
+                    vec3 d = xi - pred[j].xyz;
+                    float r2 = dot(d, d);
+                    rho += poly6(r2);
+                    float r = sqrt(r2);
+                    if (r > 1e-9) {
+                        vec3 g = spikyGrad(r) / (r * k1.z) * d;
+                        gsum += dot(g, g);
+                        gi += g;
+                    }
+                }
+                float C = max(rho / k1.z - 1.0, 0.0);
+                lamRho[i] = vec2(-C / (gsum + dot(gi, gi) + k1.w), rho);
+            }
+            """);
+
+    static final String CORRECT = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 xi = pred[i].xyz;
+                vec3 a = vec3(0);
+                uint base = i * CAP, c = nbrCount[i];
+                if (!isSand(i)) {
+                    float li = lamRho[i].x;
+                    for (uint k = 0u; k < c; k++) {
+                        uint j = nbr[base + k];
+                        vec3 d = xi - pred[j].xyz;
+                        float r2 = dot(d, d), r = sqrt(r2);
+                        if (r < 1e-9) continue;
+                        float ratio = poly6(r2) / k2.y;
+                        float scorr = -k2.z * ratio * ratio * ratio * ratio;
+                        float lj = isSand(j) ? 0.0 : lamRho[j].x;
+                        a += (li + lj + scorr) * spikyGrad(r) / (r * k1.z) * d;
+                    }
+                    float lim = 0.5 * SPACING, l = length(a);
+                    if (l > lim) a *= lim / l;
+                } else {
+                    uint cnt = 0u;
+                    bool wetI = (flags[i] & 1u) != 0u;
+                    float muS = wetI ? k3.x * 1.4 : k3.x, muK = wetI ? k3.y * 1.4 : k3.y;
+                    vec3 dxi = xi - pos[i].xyz;
+                    float invMS = k3.w;
+                    for (uint k = 0u; k < c; k++) {
+                        uint j = nbr[base + k];
+                        bool jSand = isSand(j);
+                        float rest = jSand ? SPACING : 0.9 * SPACING;
+                        vec3 d = xi - pred[j].xyz;
+                        float r = length(d);
+                        if (r < 1e-9) continue;
+                        vec3 n = d / r;
+                        float wi;
+                        if (jSand) wi = shockShare(i, j);
+                        else wi = invMS / (invMS + 1.0);
+                        if (r < rest) {
+                            float pen = rest - r;
+                            a += wi * pen * n;
+                            cnt++;
+                            if (jSand) {
+                                vec3 rel = dxi - (pred[j].xyz - pos[j].xyz);
+                                vec3 t = rel - dot(rel, n) * n;
+                                float tl = length(t);
+                                float sc = tl < muS * pen ? 1.0 : min(muK * pen / max(tl, 1e-12), 1.0);
+                                a -= wi * sc * t;
+                            }
+                        } else if (jSand && wetI && (flags[j] & 1u) != 0u && r < rest * 1.2) {
+                            a -= k2.w * (r - rest) * wi * n;
+                            cnt++;
+                        }
+                    }
+                    a *= cnt > 0u ? min(1.0, 1.5 / float(cnt)) : 0.0;
+                }
+                delta[i] = vec4(a, 0);
+            }
+            """);
+
+    /** Applies corrections, then collision with the world SDF (Coulomb friction for sand). */
+    static final String APPLY = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 x = pred[i].xyz + delta[i].xyz;
+                float f = sdf(x);
+                if (f < RADIUS * 4.0) {
+                    vec3 n; float gm = sdfGrad(x, n);
+                    float phi = f / gm - RADIUS;
+                    if (phi < 0.0) {
+                        x -= phi * n;
+                        if (isSand(i)) {
+                            vec3 rel = x - pos[i].xyz;
+                            vec3 t = rel - dot(rel, n) * n;
+                            float tl = length(t), pen = -phi;
+                            float sc = tl < k3.z * pen ? 1.0 : min(k3.z * pen / max(tl, 1e-12), 1.0);
+                            x -= sc * t;
+                        }
+                    }
+                }
+                pred[i].xyz = x;
+            }
+            """);
+
+    static final String VELOCITY = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vel[i].xyz = (pred[i].xyz - pos[i].xyz) / DT;
+            }
+            """);
+
+    /** XSPH viscosity for water into delta (scratch velocity). */
+    static final String XSPH = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 v = vel[i].xyz;
+                if (!isSand(i)) {
+                    vec3 xi = pred[i].xyz, acc = vec3(0);
+                    uint base = i * CAP, c = nbrCount[i];
+                    for (uint k = 0u; k < c; k++) {
+                        uint j = nbr[base + k];
+                        if (isSand(j)) continue;
+                        vec3 d = xi - pred[j].xyz;
+                        acc += (vel[j].xyz - v) * (poly6(dot(d, d)) / k2.x);
+                    }
+                    v += 0.02 * acc;
+                }
+                delta[i] = vec4(v, 0);
+            }
+            """);
+
+    /** Velocity from XSPH, sleeping for slow sand, and x = x*. */
+    static final String FINISH = kernel("""
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 v = delta[i].xyz;
+                float slow = vel[i].w;
+                vec3 x = pred[i].xyz;
+                if (isSand(i)) {
+                    if (dot(v, v) >= k4.x * k4.x) slow = 0.0;
+                    else if (slow < k4.y) slow += 1.0;
+                    else { v = vec3(0); x = pos[i].xyz; }
+                }
+                vel[i] = vec4(v, slow);
+                pos[i].xyz = x;
+            }
+            """);
+}

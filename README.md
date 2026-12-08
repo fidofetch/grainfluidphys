@@ -19,13 +19,13 @@ Both fake wet sand (sand touching water gets cohesion and more friction). The re
 Java 21. The viewer needs OpenGL 4.5.
 
 ```
-./gradlew run --args="cave A"              # viewer: scene (dambreak, sandpile, cave, sandwater), solver (A or C), [scale]
+./gradlew run --args="cave CG"             # viewer: scene (dambreak, sandpile, cave, sandwater), solver (A, C, or CG = C on the GPU), [scale]
 ./gradlew bench                            # headless: every scene with both solvers, Markdown table + CSV
-./gradlew bench --args="--scenes cave --solvers A,C --scale 2 --seconds 4 --threads 0"
+./gradlew bench --args="--scenes cave --solvers A,C,CG --scale 2 --seconds 4 --threads 0"
 ./gradlew test
 ```
 
-Viewer keys: **1-4** scene, **Tab** switch solver, **Space** pause, **E** fire the next scene event (dig the cave
+Viewer keys: **1-4** scene, **Tab** cycle solver (A, C, CG), **Space** pause, **E** fire the next scene event (dig the cave
 shaft early), **D** dig a sphere at the orbit centre, **R** reset; drag to orbit, wheel to zoom.
 `-Dgfp.screenshot=out.png -Dgfp.screenshotFrame=N` (through `JAVA_OPTS`) saves frame N and exits.
 
