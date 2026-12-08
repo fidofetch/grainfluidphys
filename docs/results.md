@@ -128,3 +128,31 @@ order of size:
 
 Setup note: on Pick's PC, `./gradlew` needs JAVA_HOME (for example `~/.jdks/temurin-24.0.2`); Gradle then uses
 the Java 21 toolchain for the build.
+
+## Run 6: reordering, sleeping skips and stage profiling (2026-12-08)
+
+Same PC and setup as run 5. Commit e0599c0 (41c8519 plus `-Dgfp.*` forwarding). Every job through the jobs
+tool with `--measure`, and each one ran alone.
+
+| Scene | Particles | Run 5 GPU ms | Run 6 GPU ms | Change |
+| --- | --- | --- | --- | --- |
+| sandpile | 2,880 | 1.49 | 2.03 | 1.36× slower |
+| dambreak | 3,990 | 1.39 | 2.24 | 1.61× slower |
+| sandwater | 7,353 | 1.90 | 2.12 | 1.12× slower |
+| cave | 29,160 | 2.30 | 2.14 | 1.07× faster |
+| cave, scale 2 | 129,960 | 21.6 | 22.5 | 1.04× slower |
+| cave, scale 4 | 547,560 | 97.6 | 145.6 | 1.49× slower |
+| cave, scale 8 | 2,246,760 | 411.5 | 701.5 | 1.70× slower |
+
+The 548k run without `-Dgfp.profile` gave 145.45 ms, so the timestamp queries cost nothing measurable.
+
+GPU stages at scale 8 (ms per frame): predict + count + scan + scatter 2.97, reorder + neighbours 51.68,
+stabilise 2.64, solve 533.51, velocity + XSPH + finish 94.80. The solver iterations (lambda, correct, apply)
+are 70 to 76% of the GPU time at every scale.
+
+**Reading.** The speed-ups did not pay off. Reordering every substep adds a full copy of three buffers and the
+solve still reads neighbours through `nbr[i*CAP + k]`, so 32 threads of a warp read 32 different 256-byte rows:
+the reorder made the particle reads local but left the neighbour-list reads uncoalesced, and the cost per particle
+grows with scale (0.17 µs at 130k, 0.31 µs at 2.25M), which points at memory traffic rather than arithmetic.
+Next: transpose the list to `nbr[k*N + i]`, reorder once per frame instead of every substep, and give water
+fewer substeps than sand.
