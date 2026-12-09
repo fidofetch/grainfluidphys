@@ -53,6 +53,31 @@ fill). Rain adds volume at a catchment rate; evaporation and seepage are optiona
 spill level, the excess flows along the edge to the downstream basin. Outside the active region, that transfer
 is just a rate; inside it, it becomes a waterfall (below).
 
+**As built (`tier/BasinGraph`, 2026-12-09).** The graph is a merge tree. Cells (open fraction from 8
+sub-samples; a face between two cells counts as open only where the SDF at the face centre is open) are visited
+from low to high with union-find; cells of equal height are taken together as one flat group, so a flat floor
+fills as one layer. A group touching no lower water starts a pocket; a group touching two or more becomes a
+saddle node whose children are the pockets it joins, and each child's capacity is its volume at that moment.
+Open cells on the grid border drain to an outlet, which hands water to the next tier out. Poured water runs down
+steepest-descent pointers to a pocket, fills it, spills over the saddle into the sibling (entering at the lowest
+cell across the saddle) and only fills a node's own volume once all its children are full. Height is −y or the
+distance from the planet centre, so radial gravity needs no other change.
+
+- **Dents.** A curved or sloped surface cut into cells leaves thousands of pockets about one cell deep (2017 on
+  the test planet). With no rule they trapped 9% of the water poured on a flank. Pockets shallower than
+  `pitDepth` (default 1.5 cells) hold nothing and their volume counts as their parent's.
+- **Edits.** `rebuild(sdf)` builds a new graph and re-pours each old node's water at its lowest cell, lowest
+  first. A dig through a pool floor drains the pool into the cave below it; the move is instant, which is right
+  for the far field. Inside the live zone the breach becomes particles (section 4), not yet built.
+- **Cost** (cloud container, 4 cores, one thread): build 0.5 s for 100³ cells, 4.5 s for 200³; a pour is
+  0.02–0.06 ms. A whole rebuild per dig is too slow at 200³ (the 100 m zone at 0.5 m), so a local rebuild of
+  the changed region is the next step for edits.
+- **Tests** (`BasinGraphTest`, all pass): sealed cave stays dry under a 50 m³ pool and the level is exact; a dig
+  floods it and the pool keeps exactly the rest; a small pool drains into the cave; two pockets fill and spill in
+  order and then share one level; water leaves through an open edge; a full sealed cave reports the excess;
+  400 random pours with 8 random digs conserve water to 1e-9; a bowl on a planet with radial heights holds water
+  while its flank sheds it.
+
 ## 4. The handoffs (mass conserving)
 
 All handoffs move volume as an exact count: a particle is `m = rho0 * spacing^3` of water, and every
