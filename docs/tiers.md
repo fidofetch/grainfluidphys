@@ -62,6 +62,15 @@ held by the basin's hydrostatic level (ghost particles below the level, as a bou
 patch does not collapse into a hole. This is the same seam a narrow band would need, which is the main risk:
 the test is that a woken still patch stays still (surface motion under 1 cm/s) and keeps its volume.
 
+**Settling in after a wake (from Pick's review).** New particles never match rest density exactly, and in PBF
+the resulting corrections turn into velocity, which shows up as a pop. For the first few substeps after a wake
+(start: 0.1 s), woken particles' constraint corrections move positions but are not counted in velocity, the
+same pre-stabilisation the sand already uses. Real motion still acts in full: gravity, the disturbance that
+caused the wake, and the saved flow. Saved flow is the basin's flow at the spill or the settled velocity.
+Below a threshold (start: 0.05 m/s) it is set to zero; above it, it seeds particle velocities. Blanket velocity
+damping was considered and rejected, because it would also slow the digger or the falling rock that caused the
+wake. Test: a woken still patch shows no surface motion above 1 cm/s after the settling window.
+
 ## 5. Order of work and checks
 
 1. Sand settle and wake, with the volume test. (Viewer scene: a dig into a settled pile.)
