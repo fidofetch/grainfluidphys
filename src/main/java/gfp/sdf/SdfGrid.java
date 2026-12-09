@@ -12,7 +12,17 @@ public final class SdfGrid {
     public final float ox, oy, oz;   // world position of sample (0,0,0)
     public final float h;            // spacing between samples
     public final int nx, ny, nz;
+    /** The field the solvers see: min(rock, sand). */
     public final float[] d;
+    /** Solid terrain (dig and build edit it). */
+    public final float[] rock;
+    /** Settled sand written by the resting tier ({@link #NONE} where there is none). Digging carves it too. */
+    public final float[] sand;
+    public static final float NONE = 1e3f;
+    /** Called after every carve or build, so the resting tier can wake or remove what the edit touched. */
+    public interface EditListener { void edited(SdfFn shape, boolean carve); }
+    private final java.util.List<EditListener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    public void addEditListener(EditListener l) { listeners.add(l); }
     /** Incremented on every edit, so renderers and caches know to refresh. */
     private volatile int version;
 
@@ -20,6 +30,9 @@ public final class SdfGrid {
         this.ox = ox; this.oy = oy; this.oz = oz; this.h = h;
         this.nx = nx; this.ny = ny; this.nz = nz;
         this.d = new float[nx * ny * nz];
+        this.rock = new float[nx * ny * nz];
+        this.sand = new float[nx * ny * nz];
+        java.util.Arrays.fill(sand, NONE);
     }
 
     /** Builds a grid covering [min, max] at spacing h from an analytic field. */
@@ -36,7 +49,9 @@ public final class SdfGrid {
         for (int k = 0; k < nz; k++)
             for (int j = 0; j < ny; j++)
                 for (int i = 0; i < nx; i++)
-                    d[idx(i, j, k)] = fn.eval(ox + i * h, oy + j * h, oz + k * h);
+                    rock[idx(i, j, k)] = fn.eval(ox + i * h, oy + j * h, oz + k * h);
+        java.util.Arrays.fill(sand, NONE);
+        for (int q = 0; q < d.length; q++) d[q] = rock[q];
         version++;
     }
 
@@ -100,10 +115,32 @@ public final class SdfGrid {
                 for (int i = 0; i < nx; i++) {
                     int id = idx(i, j, k);
                     float s = shape.eval(ox + i * h, oy + j * h, oz + k * h);
-                    float nv = carve ? Math.max(d[id], -s) : Math.min(d[id], s);
+                    if (carve) {
+                        rock[id] = Math.max(rock[id], -s);
+                        if (sand[id] < NONE) sand[id] = Math.max(sand[id], -s);
+                    } else {
+                        rock[id] = Math.min(rock[id], s);
+                    }
+                    float nv = Math.min(rock[id], sand[id]);
                     if (nv != d[id]) { d[id] = nv; changed++; }
                 }
         version++;
+        for (EditListener l : listeners) l.edited(shape, carve);
         return changed;
     }
+
+    /** Recombines d = min(rock, sand) over a box of sample indices (clamped) after the sand layer changed. */
+    public void recombine(int i0, int j0, int k0, int i1, int j1, int k1) {
+        i0 = Math.max(i0, 0); j0 = Math.max(j0, 0); k0 = Math.max(k0, 0);
+        i1 = Math.min(i1, nx - 1); j1 = Math.min(j1, ny - 1); k1 = Math.min(k1, nz - 1);
+        for (int k = k0; k <= k1; k++)
+            for (int j = j0; j <= j1; j++)
+                for (int i = i0; i <= i1; i++) {
+                    int id = idx(i, j, k);
+                    d[id] = Math.min(rock[id], sand[id]);
+                }
+    }
+
+    /** Marks the grid changed (renderers and GPU copies refresh). */
+    public void touch() { version++; }
 }

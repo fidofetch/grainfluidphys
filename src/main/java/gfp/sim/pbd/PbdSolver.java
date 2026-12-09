@@ -76,14 +76,25 @@ public final class PbdSolver implements ActiveSolver {
         scorrK = (float) (0.01 / gradSq);
         scorrDen = poly6((0.2f * h) * (0.2f * h));
 
+        reload();
+    }
+
+    private float lastDt = 1f / 240f;
+
+    @Override
+    public void reload() {
         int n = p.count;
-        px = new float[n]; py = new float[n]; pz = new float[n];
-        lambda = new float[n]; density = new float[n];
-        dX = new float[n]; dY = new float[n]; dZ = new float[n];
-        wet = new boolean[n];
-        shock = new float[n];
-        slow = new int[n];
-        sx = new float[n]; sy = new float[n]; sz = new float[n];
+        if (px == null || px.length < n) {
+            int cap = Math.max(n, px == null ? 0 : px.length * 3 / 2);
+            px = new float[cap]; py = new float[cap]; pz = new float[cap];
+            lambda = new float[cap]; density = new float[cap];
+            dX = new float[cap]; dY = new float[cap]; dZ = new float[cap];
+            wet = new boolean[cap];
+            shock = new float[cap];
+            slow = new int[cap];
+            sx = new float[cap]; sy = new float[cap]; sz = new float[cap];
+        }
+        for (int i = 0; i < n; i++) slow[i] = Math.round(p.rest[i] / lastDt);
     }
 
     /** Inverse-mass scale exp(-k h), with h the height against gravity relative to the lowest particle. */
@@ -107,7 +118,7 @@ public final class PbdSolver implements ActiveSolver {
             float[] nrm = new float[3];
             for (int i = lo; i < hi; i++) {
                 sx[i] = 0; sy[i] = 0; sz[i] = 0;
-                if (p.mat[i] != Particles.SAND) continue;
+                if (p.mat[i] != Particles.SAND || asleep(i)) continue;
                 float ax = 0, ay = 0, az = 0; int cnt = 0;
                 int base = i * HashGrid.CAP, c = hash.nbrCount[i];
                 for (int k = 0; k < c; k++) {
@@ -158,6 +169,7 @@ public final class PbdSolver implements ActiveSolver {
         long t0 = System.nanoTime();
         int sub = prm.pbdSubsteps;
         float dt = frameDt / sub;
+        lastDt = dt;
         for (int i = 0; i < sub; i++) substep(dt);
         stats.substeps = sub;
         stats.frameMillis = (System.nanoTime() - t0) / 1e6;
@@ -173,12 +185,19 @@ public final class PbdSolver implements ActiveSolver {
         stats.activeBlocks = 0;
     }
 
+    private int sleepSteps = Integer.MAX_VALUE;
+
+    /** Sand still for the sleep time: held in place, skips its own updates, still an obstacle (as on the GPU). */
+    private boolean asleep(int i) { return p.mat[i] == Particles.SAND && slow[i] >= sleepSteps; }
+
     private void substep(float dt) {
         final int n = p.count;
+        sleepSteps = Math.max(2, Math.round(prm.pbdSleepTime / dt));
         // predict
         par.forRange(n, (lo, hi) -> {
             float[] gv = new float[3];
             for (int i = lo; i < hi; i++) {
+                if (asleep(i)) { p.vx[i] = 0; p.vy[i] = 0; p.vz[i] = 0; px[i] = p.x[i]; py[i] = p.y[i]; pz[i] = p.z[i]; continue; }
                 prm.gravityAt(p.x[i], p.y[i], p.z[i], gv);
                 p.vx[i] += dt * gv[0]; p.vy[i] += dt * gv[1]; p.vz[i] += dt * gv[2];
                 px[i] = p.x[i] + dt * p.vx[i];
@@ -187,6 +206,21 @@ public final class PbdSolver implements ActiveSolver {
             }
         });
         hash.build(px, py, pz, n, h, par);
+        // a sleeping grain wakes when a neighbour moving faster than twice the sleep velocity touches it
+        final float wake2 = 4f * prm.pbdSleepVelocity * prm.pbdSleepVelocity, s2 = s * s;
+        par.forRange(n, (lo, hi) -> {
+            for (int i = lo; i < hi; i++) {
+                if (!asleep(i)) continue;
+                int base = i * HashGrid.CAP, c = hash.nbrCount[i];
+                for (int k = 0; k < c; k++) {
+                    int j = hash.nbr[base + k];
+                    float dx = px[i] - px[j], dy = py[i] - py[j], dz = pz[i] - pz[j];
+                    if (dx * dx + dy * dy + dz * dz >= s2) continue;
+                    if (p.vx[j] * p.vx[j] + p.vy[j] * p.vy[j] + p.vz[j] * p.vz[j] > wake2) { sx[i] = 1; break; }
+                }
+            }
+        });
+        for (int i = 0; i < n; i++) if (sx[i] == 1) { slow[i] = 0; sx[i] = 0; }
         markWet();
         computeHeights();
         // pre-stabilisation (Macklin et al. 2014, 5.2): resolve overlap that already exists at the start of
@@ -214,8 +248,10 @@ public final class PbdSolver implements ActiveSolver {
             for (int i = lo; i < hi; i++) {
                 if (p.mat[i] != Particles.SAND) continue;
                 float v2 = p.vx[i] * p.vx[i] + p.vy[i] * p.vy[i] + p.vz[i] * p.vz[i];
-                if (v2 >= sleep2) { slow[i] = 0; continue; }
-                if (slow[i] < needSteps) { slow[i]++; continue; }
+                if (v2 >= sleep2) { slow[i] = 0; p.rest[i] = 0; continue; }
+                if (slow[i] < Integer.MAX_VALUE / 2) slow[i]++;
+                p.rest[i] = slow[i] * dt;
+                if (slow[i] <= needSteps) continue;
                 p.vx[i] = 0; p.vy[i] = 0; p.vz[i] = 0; px[i] = p.x[i]; py[i] = p.y[i]; pz[i] = p.z[i];
             }
         });
@@ -290,6 +326,8 @@ public final class PbdSolver implements ActiveSolver {
                     float len2 = ax * ax + ay * ay + az * az, lim = 0.5f * s;
                     if (len2 > lim * lim) { float k = lim / (float) Math.sqrt(len2); ax *= k; ay *= k; az *= k; }
                     dX[i] = ax; dY[i] = ay; dZ[i] = az;
+                } else if (asleep(i)) {
+                    dX[i] = 0; dY[i] = 0; dZ[i] = 0;
                 } else {
                     int cnt = 0;
                     float dxi = px[i] - p.x[i], dyi = py[i] - p.y[i], dzi = pz[i] - p.z[i];
@@ -340,6 +378,7 @@ public final class PbdSolver implements ActiveSolver {
         par.forRange(p.count, (lo, hi) -> {
             float[] nrm = new float[3];
             for (int i = lo; i < hi; i++) {
+                if (asleep(i)) { px[i] = p.x[i]; py[i] = p.y[i]; pz[i] = p.z[i]; continue; }
                 float x = px[i] + dX[i], y = py[i] + dY[i], z = pz[i] + dZ[i];
                 float f = world.sample(x, y, z);
                 float gm = f < radius * 4 ? world.gradient(x, y, z, nrm) : 1f;

@@ -13,11 +13,14 @@ public final class Particles {
     public int count;
     public float[] x, y, z, vx, vy, vz;
     public byte[] mat;
+    /** Seconds this particle has been slower than the sleep velocity (solvers with sleeping keep it; 0 otherwise). */
+    public float[] rest;
 
     public Particles(int capacity) {
         x = new float[capacity]; y = new float[capacity]; z = new float[capacity];
         vx = new float[capacity]; vy = new float[capacity]; vz = new float[capacity];
         mat = new byte[capacity];
+        rest = new float[capacity];
     }
 
     public int add(float px, float py, float pz, byte material) {
@@ -26,6 +29,7 @@ public final class Particles {
         x[i] = px; y[i] = py; z[i] = pz;
         vx[i] = 0; vy[i] = 0; vz[i] = 0;
         mat[i] = material;
+        rest[i] = 0;
         return i;
     }
 
@@ -33,6 +37,14 @@ public final class Particles {
         x = Arrays.copyOf(x, cap); y = Arrays.copyOf(y, cap); z = Arrays.copyOf(z, cap);
         vx = Arrays.copyOf(vx, cap); vy = Arrays.copyOf(vy, cap); vz = Arrays.copyOf(vz, cap);
         mat = Arrays.copyOf(mat, cap);
+        rest = Arrays.copyOf(rest, cap);
+    }
+
+    /** Moves particle {@code from} into slot {@code to}. */
+    public void move(int from, int to) {
+        x[to] = x[from]; y[to] = y[from]; z[to] = z[from];
+        vx[to] = vx[from]; vy[to] = vy[from]; vz[to] = vz[from];
+        mat[to] = mat[from]; rest[to] = rest[from];
     }
 
     public int count(byte material) {
@@ -47,6 +59,7 @@ public final class Particles {
         System.arraycopy(x, 0, p.x, 0, count); System.arraycopy(y, 0, p.y, 0, count); System.arraycopy(z, 0, p.z, 0, count);
         System.arraycopy(vx, 0, p.vx, 0, count); System.arraycopy(vy, 0, p.vy, 0, count); System.arraycopy(vz, 0, p.vz, 0, count);
         System.arraycopy(mat, 0, p.mat, 0, count);
+        System.arraycopy(rest, 0, p.rest, 0, count);
         return p;
     }
 

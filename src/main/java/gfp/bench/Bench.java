@@ -22,6 +22,9 @@ import java.util.Map;
  * Writes a Markdown table to stdout and CSV to bench-results/.
  */
 public final class Bench {
+    /** -Dgfp.resting=true: run the resting tier (sand settles into the SDF and wakes) after every frame. */
+    static final boolean RESTING = Boolean.getBoolean("gfp.resting");
+
     public static void main(String[] args) throws IOException {
         List<String> scenes = new ArrayList<>(Scenes.NAMES);
         List<String> solvers = List.of("A", "C");
@@ -80,6 +83,9 @@ public final class Bench {
         scene.params.threads = threads;
         ActiveSolver s = solver(solverId);
         s.init(scene.particles, scene.world, scene.params);
+        gfp.tier.RestingTier tier = RESTING ? new gfp.tier.RestingTier(scene.world, scene.params, scene.particles) : null;
+        double tierMs = 0, activeSum = 0;
+        int startCount = scene.particles.count;
         float dur = seconds > 0 ? seconds : scene.duration;
         int frames = Math.round(dur * 60);
         float dt = 1f / 60f;
@@ -91,6 +97,15 @@ public final class Bench {
             s.stepFrame(dt);
             t += dt;
             ms[f] = s.stats().frameMillis;
+            if (tier != null) {
+                long t0 = System.nanoTime();
+                tier.update(s, dt);
+                double tm = (System.nanoTime() - t0) / 1e6;
+                ms[f] += tm;
+                tierMs += tm;
+                activeSum += s.particles().count;
+                if (tier.check(s.particles()) != 0) throw new IllegalStateException("sand not conserved at frame " + f + ": " + tier.check(s.particles()));
+            }
             if (f >= Math.min(frames / 5, 30)) gpu += s.stats().gpuMillis;
             sub += s.stats().substeps;
             comp += s.stats().waterCompression;
@@ -112,8 +127,17 @@ public final class Bench {
             }
             g.dispose();
         }
-        return new Result(s.name(), scene.particles.count, frames, avg, p95, gpu / Math.max(1, timed.length), sub / frames, comp / frames, compMax,
-                scene.measure(s.particles()));
+        Map<String, Double> metrics;
+        if (tier != null) {
+            metrics = new java.util.LinkedHashMap<>(scene.measure(tier.merged(s.particles())));
+            metrics.put("activeEnd", (double) s.particles().count);
+            metrics.put("activeMean", activeSum / frames);
+            metrics.put("settled", (double) tier.settledCount());
+            metrics.put("woken", (double) tier.wokenTotal());
+            metrics.put("dug", (double) tier.dugTotal());
+            metrics.put("tierMs", tierMs / frames);
+        } else metrics = scene.measure(s.particles());
+        return new Result(s.name(), startCount, frames, avg, p95, gpu / Math.max(1, timed.length), sub / frames, comp / frames, compMax, metrics);
     }
 
     static String fmt(Map<String, Double> m) {

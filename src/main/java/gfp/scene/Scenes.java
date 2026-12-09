@@ -16,7 +16,7 @@ import java.util.function.Function;
 public final class Scenes {
     private Scenes() {}
 
-    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater");
+    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater", "sanddig");
 
     public static Scene create(String name, float scale) {
         return switch (name) {
@@ -24,6 +24,7 @@ public final class Scenes {
             case "sandpile" -> sandPile(scale);
             case "cave" -> caveBreach(scale);
             case "sandwater" -> sandWater(scale);
+            case "sanddig" -> sandDig(scale);
             default -> throw new IllegalArgumentException("unknown scene " + name + ", expected one of " + NAMES);
         };
     }
@@ -60,6 +61,36 @@ public final class Scenes {
         Scene s = new Scene("sandpile", "Sand column collapses into a pile on a flat floor", world, p, prm, 3f);
         s.metric("reposeAngleDeg", (sc, q) -> reposeAngle(q, c, c));
         s.metric("pileHeight", (sc, q) -> percentileY(q, Particles.SAND, 0.995));
+        return s;
+    }
+
+    /**
+     * The sand column collapses and rests; at t = 4 s a shaft is dug into the side of the pile and the slope
+     * above it slides in. Tests the resting tier: settling, waking by a dig and by sliding grains, and that
+     * the pile looks the same with and without it. A finer SDF (5 cm) keeps the settled grains' spheres resolved.
+     */
+    static Scene sandDig(float scale) {
+        SimParams prm = new SimParams();
+        float L = 5f * scale;
+        SdfFn solid = SdfFn.walls(0, 0, 0, L, 4, L);
+        SdfGrid world = SdfGrid.bake(-0.2f, -0.2f, -0.2f, L + 0.2f, 4.2f, L + 0.2f, 0.05f, solid);
+        Particles p = new Particles(1024);
+        float c = L / 2, r = 0.6f * scale;
+        p.fillBox(c - r, 0.02f, c - r, c + r, 2.0f, c + r, prm.spacing(), Particles.SAND, 2);
+        Scene s = new Scene("sanddig", "Sand pile rests, then a shaft is dug into its side", world, p, prm, 7f);
+        s.event(4.0f, "dig into the side of the pile", () -> world.carve(SdfFn.cylinderY(c + 0.45f * scale, c, 0.3f, 0.05f, 3f)));
+        s.metric("pileHeight", (sc, q) -> percentileY(q, Particles.SAND, 0.995));
+        s.metric("sandInShaftFrac", (sc, q) -> {
+            int in = 0, all = 0;
+            float sx = c + 0.45f * scale;
+            for (int i = 0; i < q.count; i++) {
+                if (q.mat[i] != Particles.SAND) continue;
+                all++;
+                float dx = q.x[i] - sx, dz = q.z[i] - c;
+                if (dx * dx + dz * dz < 0.3f * 0.3f) in++;
+            }
+            return all == 0 ? 0 : (double) in / all;
+        });
         return s;
     }
 

@@ -71,6 +71,9 @@ public final class MlsMpmSolver implements ActiveSolver {
         for (int c = 0; c < 8; c++) colorBlocks[c] = new int[64];
     }
 
+    /** Path A is the sand accuracy reference only; it has no sleeping, so the resting tier is not wired to it. */
+    @Override public void reload() { throw new UnsupportedOperationException("Path A does not support the resting tier"); }
+
     @Override public Particles particles() { return p; }
     @Override public Stats stats() { return stats; }
 

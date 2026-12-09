@@ -433,9 +433,10 @@ final class PbdKernels {
                 float slow = vel[i].w;
                 vec3 x = pred[i].xyz;
                 if (isSand(i)) {
+                    // slow counts on past the sleep threshold: it is also the rest time the resting tier reads
                     if (dot(v, v) >= k4.x * k4.x) slow = 0.0;
                     else if (slow < k4.y) slow += 1.0;
-                    else { v = vec3(0); x = pos[i].xyz; }
+                    else { v = vec3(0); x = pos[i].xyz; slow = min(slow + 1.0, 1e7); }
                 }
                 vel[i] = vec4(v, slow);
                 pos[i].xyz = x;

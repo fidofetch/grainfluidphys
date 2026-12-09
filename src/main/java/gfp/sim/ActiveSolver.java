@@ -18,6 +18,12 @@ public interface ActiveSolver {
 
     Particles particles();
 
+    /**
+     * The particle set was changed from outside (particles added, removed or moved, for example by the resting
+     * tier). Picks up the new count, positions, velocities and rest times, keeping the solver's set-up.
+     */
+    void reload();
+
     /** Diagnostics for the last frame. */
     Stats stats();
 
