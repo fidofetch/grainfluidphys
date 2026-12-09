@@ -27,9 +27,19 @@ public final class RestingTier {
     private final SdfGrid grid;
     private final SimParams prm;
     private final float s, radius;
+    /**
+     * Radius of a settled grain's sphere in the SDF. A little over the particle radius: the union of spheres is
+     * softer in the hollows between grains than the grains were, and a bed that is too soft lets woken grains
+     * drop into it (motion that wakes their neighbours), while one slightly too firm is corrected by the
+     * solver's pre-stabilisation, which moves positions without adding velocity.
+     */
+    private final float bedRadius;
 
-    /** Seconds a grain must be slow before it settles. */
-    public float restTime = 1.0f;
+    /**
+     * Seconds a grain must be slow before it settles. 1 s settled grains of a large pile while the pile as a whole
+     * was still creeping; the creep then woke them in waves (11k and 46k grain piles). 2 s waits for the creep.
+     */
+    public float restTime = Float.parseFloat(System.getProperty("gfp.restTime", "2.0"));
     /** A particle faster than this wakes settled grains it can reach (hysteresis over the sleep velocity). */
     public float wakeSpeed;
     /** Settled grains this close to a dig are woken. */
@@ -66,13 +76,17 @@ public final class RestingTier {
         this.grid = grid; this.prm = prm;
         s = prm.spacing();
         radius = 0.5f * s;
-        wakeSpeed = 2f * prm.pbdSleepVelocity;
+        bedRadius = Float.parseFloat(System.getProperty("gfp.bedRadius", "0.5")) * s;
+        // well above the ~0.15 m/s a woken grain picks up settling into the hollows of the bed (the blended
+        // sand SDF is a little softer there than the grains were); at 0.1 m/s that set off waves of wakes
+        wakeSpeed = 0.3f;
         digMargin = 2f * s;
         // the sand layer must be exact wherever a solver can test contact (f < 4 radius) plus its gradient stencil,
         // or its truncation edge reads as a cliff and kicks particles
         band = 4f * radius + 3f * grid.h;
         recHash = new PointHash(2f * s);
         activeHash = new PointHash(2f * s);
+        wokenHash = new PointHash(2f * s);
         initialSand = initial.count(Particles.SAND);
         // a settled grain is a sphere of the particle radius in the SDF; a coarser grid blurs the spheres into
         // bumps and holes that kick the particles resting on them (seen at 10 cm with 5 cm grains)
@@ -100,6 +114,7 @@ public final class RestingTier {
 
         lastEvents.clear();
         boolean[] wake = new boolean[recCount];
+        boolean[] byDig = new boolean[recCount];
         int toWake = 0;
 
         long t1 = System.nanoTime(); phaseNs[0] += t1 - t0;
@@ -109,7 +124,7 @@ public final class RestingTier {
                 if (!alive[r]) continue;
                 float f = dig.eval(rx[r], ry[r], rz[r]);
                 if (f < 0 && digRemoves) { removeRecord(r); dugTotal++; markDirty(rx[r], ry[r], rz[r]); }
-                else if (f < digMargin && !wake[r]) { wake[r] = true; toWake++; wokenDig++; }
+                else if (f < digMargin && !wake[r]) { wake[r] = true; byDig[r] = true; toWake++; wokenDig++; }
             }
         }
         pendingDigs.clear();
@@ -117,16 +132,30 @@ public final class RestingTier {
         // 2. moving particles wake the settled grains they can reach this frame
         float w2 = wakeSpeed * wakeSpeed, ww2 = waterWakeSpeed * waterWakeSpeed;
         int[] cnt = {0};
+        float[] gw = new float[3];
         for (int i = 0; i < n; i++) {
             float v2 = p.vx[i] * p.vx[i] + p.vy[i] * p.vy[i] + p.vz[i] * p.vz[i];
             if (v2 < (p.mat[i] == Particles.WATER ? ww2 : w2)) continue;
             float reach = s + (float) Math.sqrt(v2) * frameDt + radius;
             final float xi = p.x[i], yi = p.y[i], zi = p.z[i], reach2 = reach * reach;
             final boolean water = p.mat[i] == Particles.WATER;
+            final float vxi = p.vx[i], vyi = p.vy[i], vzi = p.vz[i], vl = (float) Math.sqrt(v2);
+            prm.gravityAt(xi, yi, zi, gw);
+            float gl = (float) Math.sqrt(gw[0] * gw[0] + gw[1] * gw[1] + gw[2] * gw[2]);
+            final float ux = -gw[0] / gl, uy = -gw[1] / gl, uz = -gw[2] / gl;
             recHash.query(xi, yi, zi, reach, r -> {
                 if (!alive[r] || wake[r]) return;
                 float dx = rx[r] - xi, dy = ry[r] - yi, dz = rz[r] - zi;
-                if (dx * dx + dy * dy + dz * dz < reach2) { wake[r] = true; cnt[0]++; if (water) wokenWater++; else wokenSand++; }
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 >= reach2) return;
+                // only a mover heading into the grain, or one that was holding it up, disturbs it: flow sliding
+                // along the surface of a settled bed leaves the grains beneath it settled
+                float dl = (float) Math.sqrt(d2);
+                float along = dx * vxi + dy * vyi + dz * vzi;
+                boolean approaching = along > 0.3f * dl * vl;
+                // a mover below the grain and moving away from it was holding it up
+                boolean supported = dx * ux + dy * uy + dz * uz > 0.5f * s && along < -0.3f * dl * vl;
+                if (approaching || supported) { wake[r] = true; cnt[0]++; if (water) wokenWater++; else wokenSand++; }
             });
         }
         toWake += cnt[0];
@@ -146,11 +175,18 @@ public final class RestingTier {
             final int self = i;
             boolean[] covered = {false};
             // a grain counts as buried when another sits above it, within 45 degrees of up
+            // and every active neighbour is asleep too: settling a grain inside a bed that still creeps freezes
+            // it, the creeping neighbours then run into it and wake it, and on a 46k pile that cascaded
+            boolean[] calm = {true};
+            final float calmRest = prm.pbdSleepTime;
             activeHash.query(xi, yi, zi, near, j -> {
-                if (covered[0] || j == self) return;
-                if (p.mat[j] != Particles.SAND && p.mat[j] != Particles.WATER) return;
-                covered[0] |= above(p.x[j] - xi, p.y[j] - yi, p.z[j] - zi, ux, uy, uz, near2);
+                if (!calm[0] || j == self) return;
+                float ex = p.x[j] - xi, ey = p.y[j] - yi, ez = p.z[j] - zi;
+                if (ex * ex + ey * ey + ez * ez >= near2) return;
+                if (p.rest[j] < calmRest) { calm[0] = false; return; }
+                covered[0] |= above(ex, ey, ez, ux, uy, uz, near2);
             });
+            if (!calm[0]) continue;
             if (!covered[0]) recHash.query(xi, yi, zi, near, r -> {
                 if (covered[0] || !alive[r]) return;
                 covered[0] |= above(rx[r] - xi, ry[r] - yi, rz[r] - zi, ux, uy, uz, near2);
@@ -174,15 +210,21 @@ public final class RestingTier {
             p.count--;
             settledTotal++;
         }
+        int firstWoken = p.count;
         for (int r = 0; r < wake.length; r++) {
             if (!wake[r] || !alive[r]) continue;
             int i = p.add(rx[r], ry[r], rz[r], Particles.SAND);
             lastEvents.add(new float[]{rx[r], ry[r], rz[r], 0});
-            p.rest[i] = 0;
+            // Settling window (docs/tiers.md): a grain woken by nearby motion comes back asleep, as a still
+            // obstacle that the solver wakes only if a moving neighbour touches it. Waking it fully let the small
+            // overlaps of a packed bed turn into velocity, which woke its neighbours in turn (cascades through
+            // a 46k pile on the PC). A dig takes away support, so grains near a dig come back awake.
+            p.rest[i] = byDig[r] ? 0 : prm.pbdSleepTime * 1.1f + 0.01f;
             removeRecord(r);
             markDirty(rx[r], ry[r], rz[r]);
             wokenTotal++;
         }
+        if (p.count > firstWoken) separateWoken(p, firstWoken);
         long t4 = System.nanoTime(); phaseNs[3] += t4 - t3;
         rebuildDirty();
         long t5 = System.nanoTime(); phaseNs[4] += t5 - t4;
@@ -197,6 +239,35 @@ public final class RestingTier {
         solver.reload();
         phaseNs[6] += System.nanoTime() - t6;
         return true;
+    }
+
+    private final PointHash wokenHash;
+
+    /**
+     * Settling window, positional part: an active grain may have sunk slightly into the settled bed (the bed is a
+     * blended SDF, softer in the hollows between grains than the grains were). When a settled grain comes back,
+     * push such neighbours out of it by moving their positions only, so the overlap does not become velocity.
+     */
+    private void separateWoken(Particles p, int first) {
+        wokenHash.clear();
+        for (int i = first; i < p.count; i++) wokenHash.insert(i, p.x[i], p.y[i], p.z[i]);
+        final float s2 = s * s;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < first; i++) {
+                if (p.mat[i] != Particles.SAND && p.mat[i] != Particles.WATER) continue;
+                final int self = i;
+                final float rest = p.mat[i] == Particles.SAND ? s : 0.9f * s, rest2 = rest * rest;
+                float[] push = new float[3];
+                wokenHash.query(p.x[i], p.y[i], p.z[i], rest, j -> {
+                    float dx = p.x[self] - p.x[j], dy = p.y[self] - p.y[j], dz = p.z[self] - p.z[j];
+                    float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 >= rest2 || d2 < 1e-12f) return;
+                    float d = (float) Math.sqrt(d2), k = (rest - d) / d;
+                    push[0] += k * dx; push[1] += k * dy; push[2] += k * dz;
+                });
+                p.x[i] += push[0]; p.y[i] += push[1]; p.z[i] += push[2];
+            }
+        }
     }
 
     private static boolean above(float dx, float dy, float dz, float ux, float uy, float uz, float near2) {
@@ -239,7 +310,7 @@ public final class RestingTier {
             for (int j = Math.max(j0, 0); j <= Math.min(j1, grid.ny - 1); j++)
                 for (int i = Math.max(i0, 0); i <= Math.min(i1, grid.nx - 1); i++) {
                     float x = grid.ox + i * grid.h - cx, y = grid.oy + j * grid.h - cy, z = grid.oz + k * grid.h - cz;
-                    float v = (float) Math.sqrt(x * x + y * y + z * z) - radius;
+                    float v = (float) Math.sqrt(x * x + y * y + z * z) - bedRadius;
                     if (v > band) continue;
                     int id = grid.idx(i, j, k);
                     if (v < grid.sand[id]) grid.sand[id] = v;
@@ -303,7 +374,7 @@ public final class RestingTier {
                             float d2 = dx * dx + dy * dy + dz * dz;
                             if (d2 < best2) best2 = d2;
                         }
-                        float v = best2 == Float.MAX_VALUE ? SdfGrid.NONE : (float) Math.sqrt(best2) - radius;
+                        float v = best2 == Float.MAX_VALUE ? SdfGrid.NONE : (float) Math.sqrt(best2) - bedRadius;
                         if (v > band) v = SdfGrid.NONE;
                         grid.sand[q] = v;
                         grid.d[q] = Math.min(grid.rock[q], v);
