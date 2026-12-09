@@ -51,9 +51,20 @@ final class PbdKernels {
             #define RADIUS   k0.z
             #define DT       k0.w
 
+            // Trilinear by hand from texelFetch: hardware filtering on NVIDIA uses 8-bit interpolation weights
+            // (CUDA C Programming Guide, texture fetching appendix), which steps a 5 cm field by ~0.2 mm and
+            // jitters grains resting on curved surfaces above the sleep velocity. This matches the CPU exactly.
             float sdf(vec3 p) {
-                vec3 uvw = ((p - sdfOrigin.xyz) / sdfOrigin.w + 0.5) / sdfDims.xyz;
-                return texture(uSdf, uvw).r;
+                vec3 g = clamp((p - sdfOrigin.xyz) / sdfOrigin.w, vec3(0.0), sdfDims.xyz - 1.0001);
+                ivec3 i = ivec3(floor(g));
+                vec3 t = g - vec3(i);
+                float c000 = texelFetch(uSdf, i, 0).r,                  c100 = texelFetch(uSdf, i + ivec3(1, 0, 0), 0).r;
+                float c010 = texelFetch(uSdf, i + ivec3(0, 1, 0), 0).r, c110 = texelFetch(uSdf, i + ivec3(1, 1, 0), 0).r;
+                float c001 = texelFetch(uSdf, i + ivec3(0, 0, 1), 0).r, c101 = texelFetch(uSdf, i + ivec3(1, 0, 1), 0).r;
+                float c011 = texelFetch(uSdf, i + ivec3(0, 1, 1), 0).r, c111 = texelFetch(uSdf, i + ivec3(1, 1, 1), 0).r;
+                float c00 = mix(c000, c100, t.x), c10 = mix(c010, c110, t.x);
+                float c01 = mix(c001, c101, t.x), c11 = mix(c011, c111, t.x);
+                return mix(mix(c00, c10, t.y), mix(c01, c11, t.y), t.z);
             }
             // outward normal in n, returns |grad f| (the field need not be an exact distance)
             float sdfGrad(vec3 p, out vec3 n) {
