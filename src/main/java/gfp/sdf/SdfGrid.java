@@ -52,6 +52,7 @@ public final class SdfGrid {
                     rock[idx(i, j, k)] = fn.eval(ox + i * h, oy + j * h, oz + k * h);
         java.util.Arrays.fill(sand, NONE);
         for (int q = 0; q < d.length; q++) d[q] = rock[q];
+        dirtyAll = true;
         version++;
     }
 
@@ -124,6 +125,7 @@ public final class SdfGrid {
                     float nv = Math.min(rock[id], sand[id]);
                     if (nv != d[id]) { d[id] = nv; changed++; }
                 }
+        dirtyAll = true;
         version++;
         for (EditListener l : listeners) l.edited(shape, carve);
         return changed;
@@ -139,8 +141,36 @@ public final class SdfGrid {
                     int id = idx(i, j, k);
                     d[id] = Math.min(rock[id], sand[id]);
                 }
+        markChanged(i0, j0, k0, i1, j1, k1);
     }
 
     /** Marks the grid changed (renderers and GPU copies refresh). */
     public void touch() { version++; }
+
+    // Union of sample boxes changed since the last takeDirty(), so a GPU copy can upload only that part.
+    private int di0 = Integer.MAX_VALUE, dj0, dk0, di1 = -1, dj1, dk1;
+    private boolean dirtyAll = true;
+
+    /** Records that samples in [i0..i1] x [j0..j1] x [k0..k1] changed (clamped). */
+    public void markChanged(int i0, int j0, int k0, int i1, int j1, int k1) {
+        i0 = Math.max(i0, 0); j0 = Math.max(j0, 0); k0 = Math.max(k0, 0);
+        i1 = Math.min(i1, nx - 1); j1 = Math.min(j1, ny - 1); k1 = Math.min(k1, nz - 1);
+        if (i0 > i1 || j0 > j1 || k0 > k1) return;
+        if (di1 < 0) { di0 = i0; dj0 = j0; dk0 = k0; di1 = i1; dj1 = j1; dk1 = k1; return; }
+        di0 = Math.min(di0, i0); dj0 = Math.min(dj0, j0); dk0 = Math.min(dk0, k0);
+        di1 = Math.max(di1, i1); dj1 = Math.max(dj1, j1); dk1 = Math.max(dk1, k1);
+    }
+
+    /**
+     * The changed box since the last call as {i0, j0, k0, i1, j1, k1}, the whole grid if an edit touched
+     * everything, or null if nothing changed. Resets the record. For one consumer (the GPU solver).
+     */
+    public int[] takeDirty() {
+        int[] r;
+        if (dirtyAll) r = new int[]{0, 0, 0, nx - 1, ny - 1, nz - 1};
+        else if (di1 < 0) r = null;
+        else r = new int[]{di0, dj0, dk0, di1, dj1, dk1};
+        dirtyAll = false; di1 = -1;
+        return r;
+    }
 }

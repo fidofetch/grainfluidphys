@@ -162,16 +162,29 @@ public final class GpuPbdSolver implements ActiveSolver {
 
     private void uploadSdf() {
         if (world.version() == sdfVersion) return;
-        if (sdfTex != 0) glDeleteTextures(sdfTex);
-        sdfTex = glCreateTextures(GL_TEXTURE_3D);
-        glTextureStorage3D(sdfTex, 1, GL_R32F, world.nx, world.ny, world.nz);
-        FloatBuffer fb = BufferUtils.createFloatBuffer(world.d.length).put(world.d).flip();
-        glTextureSubImage3D(sdfTex, 0, 0, 0, 0, world.nx, world.ny, world.nz, GL_RED, GL_FLOAT, fb);
-        glTextureParameteri(sdfTex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTextureParameteri(sdfTex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        int[] box = world.takeDirty();
+        if (sdfTex == 0) box = new int[]{0, 0, 0, world.nx - 1, world.ny - 1, world.nz - 1};
+        if (sdfTex == 0) {
+            sdfTex = glCreateTextures(GL_TEXTURE_3D);
+            glTextureStorage3D(sdfTex, 1, GL_R32F, world.nx, world.ny, world.nz);
+            glTextureParameteri(sdfTex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTextureParameteri(sdfTex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        }
+        if (box != null) {
+            // upload only the changed box: rows of the CPU array, with the full grid as the unpack pitch
+            int w = box[3] - box[0] + 1, hgt = box[4] - box[1] + 1, dep = box[5] - box[2] + 1;
+            int first = world.idx(box[0], box[1], box[2]);
+            int span = world.idx(box[3], box[4], box[5]) - first + 1;
+            FloatBuffer fb = BufferUtils.createFloatBuffer(span).put(world.d, first, span).flip();
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, world.nx);
+            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, world.ny);
+            glTextureSubImage3D(sdfTex, 0, box[0], box[1], box[2], w, hgt, dep, GL_RED, GL_FLOAT, fb);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+        }
         sdfVersion = world.version();
     }
 

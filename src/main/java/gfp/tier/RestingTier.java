@@ -252,6 +252,7 @@ public final class RestingTier {
         int nxy = grid.nx * grid.ny;
         for (int id = dirty.nextSetBit(0); id >= 0; id = dirty.nextSetBit(id + 1)) {
             int k = id / nxy, rem = id - k * nxy, j = rem / grid.nx, i = rem - j * grid.nx;
+            grid.markChanged(i, j, k, i, j, k);
             final float x = grid.ox + i * grid.h, y = grid.oy + j * grid.h, z = grid.oz + k * grid.h;
             float[] best = {SdfGrid.NONE};
             recHash.query(x, y, z, band + radius, r -> {
