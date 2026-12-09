@@ -150,6 +150,11 @@ public final class Bench {
             metrics.put("woken", (double) tier.wokenTotal());
             metrics.put("dug", (double) tier.dugTotal());
             metrics.put("tierMs", tierMs / frames);
+            if (TRACE) {
+                StringBuilder b = new StringBuilder("  tier phases (ms/frame): hash, wake, settle-test, apply, rebuild, recombine, reload =");
+                for (long ns : tier.phaseNs) b.append(String.format(Locale.ROOT, " %.2f", ns / 1e6 / frames));
+                System.err.println(b);
+            }
         } else metrics = scene.measure(s.particles());
         return new Result(s.name(), startCount, frames, avg, p95, gpu / Math.max(1, timed.length), sub / frames, comp / frames, compMax, metrics);
     }

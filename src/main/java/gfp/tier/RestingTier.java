@@ -57,6 +57,8 @@ public final class RestingTier {
     private long settledTotal, wokenTotal, dugTotal;
     /** Wakes by cause, for tracing: dig, moving sand, moving water. */
     public long wokenDig, wokenSand, wokenWater;
+    /** Time per phase (ns, cumulative): hash, digs+motion wake, settle test, settle+wake apply, sand rebuild, recombine, reload. */
+    public final long[] phaseNs = new long[7];
     private final int initialSand;
     private final float band;
 
@@ -92,6 +94,7 @@ public final class RestingTier {
     public boolean update(ActiveSolver solver, float frameDt) {
         Particles p = solver.particles();
         int n = p.count;
+        long t0 = System.nanoTime();
         activeHash.clear();
         for (int i = 0; i < n; i++) activeHash.insert(i, p.x[i], p.y[i], p.z[i]);
 
@@ -99,6 +102,7 @@ public final class RestingTier {
         boolean[] wake = new boolean[recCount];
         int toWake = 0;
 
+        long t1 = System.nanoTime(); phaseNs[0] += t1 - t0;
         // 1. digs: grains inside are removed (dug), grains near the cut wake
         for (SdfFn dig : pendingDigs) {
             for (int r = 0; r < recCount; r++) {
@@ -127,6 +131,7 @@ public final class RestingTier {
         }
         toWake += cnt[0];
 
+        long t2 = System.nanoTime(); phaseNs[1] += t2 - t1;
         // 3. settle: slow, buried sand
         boolean[] settle = new boolean[n];
         int toSettle = 0;
@@ -153,6 +158,7 @@ public final class RestingTier {
             if (covered[0]) { settle[i] = true; toSettle++; }
         }
 
+        long t3 = System.nanoTime(); phaseNs[2] += t3 - t2;
         if (toWake == 0 && toSettle == 0 && dirty.isEmpty()) return false;
 
         // apply: settled particles leave (swap-remove), woken grains come back
@@ -177,7 +183,9 @@ public final class RestingTier {
             markDirty(rx[r], ry[r], rz[r]);
             wokenTotal++;
         }
+        long t4 = System.nanoTime(); phaseNs[3] += t4 - t3;
         rebuildDirty();
+        long t5 = System.nanoTime(); phaseNs[4] += t5 - t4;
         if (toSettle > 0) {
             int i0 = (int) Math.floor((minX - band - grid.ox) / grid.h), i1 = (int) Math.ceil((maxX + band - grid.ox) / grid.h);
             int j0 = (int) Math.floor((minY - band - grid.oy) / grid.h), j1 = (int) Math.ceil((maxY + band - grid.oy) / grid.h);
@@ -185,7 +193,9 @@ public final class RestingTier {
             grid.recombine(i0, j0, k0, i1, j1, k1);
         }
         grid.touch();
+        long t6 = System.nanoTime(); phaseNs[5] += t6 - t5;
         solver.reload();
+        phaseNs[6] += System.nanoTime() - t6;
         return true;
     }
 
@@ -250,21 +260,55 @@ public final class RestingTier {
             }
     }
 
-    /** Recomputes every marked sample from the grains still recorded, then recombines it with the rock. */
+    /**
+     * Recomputes every marked sample from the grains still recorded, then recombines it with the rock. Works in
+     * blocks of 4^3 samples so one hash query serves 64 samples.
+     */
     private void rebuildDirty() {
+        final int B = 4;
+        int bx = (grid.nx + B - 1) / B, by = (grid.ny + B - 1) / B;
+        java.util.BitSet doneBlocks = new java.util.BitSet();
         int nxy = grid.nx * grid.ny;
+        float half = 0.5f * B * grid.h * 1.7321f;   // half diagonal of a block
+        int[] cand = new int[256];
         for (int id = dirty.nextSetBit(0); id >= 0; id = dirty.nextSetBit(id + 1)) {
             int k = id / nxy, rem = id - k * nxy, j = rem / grid.nx, i = rem - j * grid.nx;
-            grid.markChanged(i, j, k, i, j, k);
-            final float x = grid.ox + i * grid.h, y = grid.oy + j * grid.h, z = grid.oz + k * grid.h;
-            float[] best = {SdfGrid.NONE};
-            recHash.query(x, y, z, band + radius, r -> {
-                float dx = x - rx[r], dy = y - ry[r], dz = z - rz[r];
-                float v = (float) Math.sqrt(dx * dx + dy * dy + dz * dz) - radius;
-                if (v <= band && v < best[0]) best[0] = v;
+            int bi = i / B, bj = j / B, bk = k / B, blk = bi + bx * (bj + by * bk);
+            if (doneBlocks.get(blk)) continue;
+            doneBlocks.set(blk);
+            int i0 = bi * B, j0 = bj * B, k0 = bk * B;
+            int i1 = Math.min(i0 + B, grid.nx) - 1, j1 = Math.min(j0 + B, grid.ny) - 1, k1 = Math.min(k0 + B, grid.nz) - 1;
+            float cx = grid.ox + (i0 + i1) * 0.5f * grid.h, cy = grid.oy + (j0 + j1) * 0.5f * grid.h, cz = grid.oz + (k0 + k1) * 0.5f * grid.h;
+            float reach = band + radius + half, reach2 = reach * reach;
+            int[] nc = {0};
+            int[][] cref = {cand};
+            recHash.query(cx, cy, cz, reach, r -> {
+                float dx = rx[r] - cx, dy = ry[r] - cy, dz = rz[r] - cz;
+                if (dx * dx + dy * dy + dz * dz >= reach2) return;
+                if (nc[0] == cref[0].length) cref[0] = Arrays.copyOf(cref[0], nc[0] * 2);
+                cref[0][nc[0]++] = r;
             });
-            grid.sand[id] = best[0];
-            grid.d[id] = Math.min(grid.rock[id], best[0]);
+            cand = cref[0];
+            int n = nc[0];
+            for (int kk = k0; kk <= k1; kk++)
+                for (int jj = j0; jj <= j1; jj++)
+                    for (int ii = i0; ii <= i1; ii++) {
+                        int q = grid.idx(ii, jj, kk);
+                        if (!dirty.get(q)) continue;
+                        float x = grid.ox + ii * grid.h, y = grid.oy + jj * grid.h, z = grid.oz + kk * grid.h;
+                        float best2 = Float.MAX_VALUE;
+                        for (int c = 0; c < n; c++) {
+                            int r = cand[c];
+                            float dx = x - rx[r], dy = y - ry[r], dz = z - rz[r];
+                            float d2 = dx * dx + dy * dy + dz * dz;
+                            if (d2 < best2) best2 = d2;
+                        }
+                        float v = best2 == Float.MAX_VALUE ? SdfGrid.NONE : (float) Math.sqrt(best2) - radius;
+                        if (v > band) v = SdfGrid.NONE;
+                        grid.sand[q] = v;
+                        grid.d[q] = Math.min(grid.rock[q], v);
+                    }
+            grid.markChanged(i0, j0, k0, i1, j1, k1);
         }
         dirty.clear();
     }
