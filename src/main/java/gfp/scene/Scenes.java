@@ -108,7 +108,7 @@ public final class Scenes {
         SdfGrid world = SdfGrid.bake(-0.2f, -0.2f, -0.2f, L + 0.2f, 3.2f, L + 0.2f, 0.05f, solid);
         Particles p = new Particles(1024);
         p.fillBox(0.0f, 0.0f, 0.0f, L, 0.6f, L, prm.spacing(), Particles.SAND, 5, 0f);
-        for (int i = 0; i < p.count; i++) p.rest[i] = 5f;
+        for (int i = 0; i < p.count; i++) p.rest[i] = 2f;   // asleep, and just at the resting tier's settle time
         Scene s = new Scene("sandfield", "Wide resting sand bed, a shaft dug into it at 1 s", world, p, prm, 4f);
         float c = L / 2;
         s.event(1.0f, "dig a shaft into the bed", () -> world.carve(SdfFn.cylinderY(c, c, 0.5f, 0.05f, 3f)));

@@ -169,8 +169,10 @@ public final class RestingTier {
         float near = 1.6f * s, near2 = near * near;
         for (int i = 0; i < n; i++) {
             if (p.mat[i] != Particles.SAND || p.rest[i] < restTime) continue;
-            // grains that stay on the surface would be retested every frame; spread the test over 8 frames
-            if (((i + frame) & 7) != 0) continue;
+            // test a grain when it first reaches the rest time; after that (surface grains, which never settle)
+            // only about once a second, spread over frames, so a still surface costs almost nothing
+            boolean justRested = p.rest[i] < restTime + frameDt * 1.5f;
+            if (!justRested && ((i + frame) & 63) != 0) continue;
             prm.gravityAt(p.x[i], p.y[i], p.z[i], g);
             float gl = (float) Math.sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
             final float ux = -g[0] / gl, uy = -g[1] / gl, uz = -g[2] / gl;

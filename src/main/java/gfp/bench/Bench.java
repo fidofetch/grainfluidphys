@@ -104,7 +104,7 @@ public final class Bench {
                 tier.update(s, dt);
                 double tm = (System.nanoTime() - t0) / 1e6;
                 ms[f] += tm;
-                tierMs += tm;
+                if (f >= Math.min(frames / 5, 30)) tierMs += tm;   // steady state, like the frame timings
                 activeSum += s.particles().count;
                 if (TRACE && f % 15 == 0) {
                     gfp.sim.Particles q = s.particles();
@@ -149,7 +149,7 @@ public final class Bench {
             metrics.put("settled", (double) tier.settledCount());
             metrics.put("woken", (double) tier.wokenTotal());
             metrics.put("dug", (double) tier.dugTotal());
-            metrics.put("tierMs", tierMs / frames);
+            metrics.put("tierMs", tierMs / Math.max(1, frames - Math.min(frames / 5, 30)));
             if (TRACE) {
                 StringBuilder b = new StringBuilder("  tier phases (ms/frame): hash, wake, settle-test, apply, rebuild, recombine, reload =");
                 for (long ns : tier.phaseNs) b.append(String.format(Locale.ROOT, " %.2f", ns / 1e6 / frames));
