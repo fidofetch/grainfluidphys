@@ -27,6 +27,14 @@ region around a disturbance (a breach, a dig, a falling body, the player wading)
   and refilled with particles at loose packing, with the velocity of whatever touched it. Only the touched
   shell wakes; the bulk stays solid, which is why sand naturally gets "detail only at the surface".
 
+**As built (run 8).** Grains settle after 2 s slow and only where every active neighbour is asleep and
+another grain sits above; the free surface stays as sleeping particles. A grain woken by motion returns asleep
+(an obstacle the solver wakes only if a moving neighbour touches it); one woken by a dig returns awake. Movers
+wake a settled grain only if heading into it or leaving from under it, at over 0.3 m/s. Woken grains push
+active neighbours out by position only. The SDF needs a spacing within about 1.3x the grain radius (5 cm
+here; the engine's finest is 6.25 cm, not yet tested), and the GPU must sample it with exact trilinear
+weights, not hardware filtering.
+
 ## 3. Water: basins
 
 **Building the graph.** Over the 100 m cube plus a margin, sample the SDF on a coarse grid (start: 1 m) and

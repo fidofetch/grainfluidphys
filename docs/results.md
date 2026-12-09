@@ -183,3 +183,40 @@ linear in particle count, about 47 ns per particle per frame at 2.25M (was 180 n
 holds about 170,000 moving particles. Small scenes pay a fixed ~2.4 ms, mostly per-dispatch overhead and the
 minimum 65,536-slot hash table; that matters little at game scale but could be trimmed. Next targets: the neighbour
 search (30%) and fewer water substeps.
+
+## Run 8: the sand resting tier (2026-12-09)
+
+Pick's PC (RTX 3080 Ti), jobs tool with `--measure`, each run alone. Scene `sanddig`: a sand column collapses
+into a pile, at t = 4 s a 0.3 m shaft is dug into its side. `-Dgfp.resting=true` runs the resting tier
+(docs/tiers.md, section 2) after every frame; `-Dgfp.trace=true` prints its state.
+
+What it took to get here, in order (each found from a trace on the PC):
+
+1. **GPU texture filtering.** With hardware trilinear filtering the pile never came to rest on the GPU with the
+   tier on (vmax 0.2 to 0.7 m/s) while the CPU went to zero. NVIDIA filters with 8-bit interpolation weights,
+   which steps contact distances on the curved settled bed. Sampling by hand with `texelFetch` (commit 91f4b0e)
+   matches the CPU sampler exactly, and made the 548k cave slightly faster (25.4 to 21.1 GPU ms).
+2. **Wake waves in large piles.** At 46k grains, grains settled while the pile as a whole was still creeping;
+   the creep woke them, woken grains dropped a little into the bed and woke their neighbours, and so on. Fixed
+   (f05e9ca) by settling after 2 s slow (was 1 s) and only where all active neighbours are asleep, returning
+   motion-woken grains asleep, and waking only for movers heading into a grain or leaving from under it.
+3. **Tier cost.** Recomputing the sand layer per sample took 17 ms/frame at 11.5k grains; doing it per 4^3
+   block (one hash query per block) takes 2.4 ms.
+
+| Run | Grains | ms/frame | GPU ms | Tier ms | Settled before dig | Total wakes |
+| --- | --- | --- | --- | --- | --- | --- |
+| scale 1, no tier | 2,880 | 2.4 | 2.26 | - | - | - |
+| scale 1, tier | 2,880 | 2.6 | 0.97 | 1.18 | 2,119 (74%) | 2,012 |
+| scale 4, no tier | 46,080 | 2.8 | 2.27 | - | - | - |
+| scale 4, tier, before fix 2 | 46,080 | 120.2 | 11.93 | 93.6 | ~1,000 (churning) | 131,050 |
+| scale 4, tier | 46,080 | 25.3 | 3.65 | 16.9 | 40,548 (88%) | 49,919 |
+
+Shape: pile height 1.469 m with the tier against 1.479 m without at scale 4, 0.621 against 0.628 m at scale 1;
+sand in the shaft the same (0.008, 0.064). Sand is conserved exactly (checked every frame).
+
+**Reading.** The tier now behaves: a resting pile goes almost entirely into the SDF and stays there until
+disturbed. It does not save GPU time yet at this size, because sleeping grains are already cheap and the dig
+wakes most of the pile (the shaft cuts the middle of a 1.5 m pile, so much of it really does move). Its own
+CPU cost (17 ms at 46k, 12 ms of it the sand-layer rebuild after the dig) has to move to the GPU before it
+helps a frame budget. Where it should pay is a 100 m region full of old settled sand, which as particles would
+cost neighbour search and memory every frame; that is the next measurement.
