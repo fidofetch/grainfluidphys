@@ -220,3 +220,28 @@ wakes most of the pile (the shaft cuts the middle of a 1.5 m pile, so much of it
 CPU cost (17 ms at 46k, 12 ms of it the sand-layer rebuild after the dig) has to move to the GPU before it
 helps a frame budget. Where it should pay is a 100 m region full of old settled sand, which as particles would
 cost neighbour search and memory every frame; that is the next measurement.
+
+## Run 9: where the resting tier pays, a wide bed of old sand (2026-12-09)
+
+Pick's PC, jobs tool with `--measure`, each run alone. Scene `sandfield`: a 10 m x 10 m x 0.6 m bed (scale 1,
+60,000 grains; scale 2 is 20 m x 20 m, 240,000) that starts asleep, with a 0.5 m shaft dug at t = 1 s. Tier time
+is steady state (after the first half second, which holds the one-off settling of the whole bed).
+
+| Run | ms/frame | p95 | GPU ms | Tier ms (CPU) | Active at end |
+| --- | --- | --- | --- | --- | --- |
+| 60k, no tier (b0b8031) | 2.5 | 3.3 | 1.92 | - | 60,000 |
+| 60k, tier (b3c3da3) | 2.6 | 4.0 | 1.07 | 1.06 | 10,000 |
+| 240k, no tier (b0b8031) | 6.4 | 7.4 | 4.40 | - | 240,000 |
+| 240k, tier, first version (b0b8031) | 13.6 | 28.0 | 1.78 | 14.3 | 40,000 |
+| 240k, tier (b3c3da3) | 5.2 | 7.0 | 1.16 | 2.66 | 40,000 |
+
+The grains left active are the top layer of the bed (100 x 100 and 200 x 200), which stays as sleeping particles
+by design so anything landing on the bed touches exact grains. Same shaft and bed measures with and without
+the tier.
+
+**Reading.** Sleeping grains are cheap but not free on the GPU: about 18 ns each per frame (4.4 ms for 240k).
+With everything below the surface in the SDF, GPU time stops growing with depth: 1.16 ms at 240k. The tier's own
+CPU work was the problem in the first version (re-testing the surface grains every frame); testing grains when
+they first reach the rest time, and surface grains once a second, brought it to 2.7 ms, so the tier now wins at
+240k (5.2 against 6.4 ms) and breaks even at 60k. What is left on the CPU (the active-particle hash, the periodic
+surface test, deposits) is the part to move to the GPU when budgets get tight.
