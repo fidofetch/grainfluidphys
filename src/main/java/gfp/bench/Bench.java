@@ -24,6 +24,8 @@ import java.util.Map;
 public final class Bench {
     /** -Dgfp.resting=true: run the resting tier (sand settles into the SDF and wakes) after every frame. */
     static final boolean RESTING = Boolean.getBoolean("gfp.resting");
+    /** -Dgfp.trace=true: with the resting tier, print its state every quarter second. */
+    static final boolean TRACE = Boolean.getBoolean("gfp.trace");
 
     public static void main(String[] args) throws IOException {
         List<String> scenes = new ArrayList<>(Scenes.NAMES);
@@ -104,6 +106,18 @@ public final class Bench {
                 ms[f] += tm;
                 tierMs += tm;
                 activeSum += s.particles().count;
+                if (TRACE && f % 15 == 0) {
+                    gfp.sim.Particles q = s.particles();
+                    int slow = 0, asleepish = 0; float vmax = 0;
+                    for (int i = 0; i < q.count; i++) {
+                        float v2 = q.vx[i] * q.vx[i] + q.vy[i] * q.vy[i] + q.vz[i] * q.vz[i];
+                        vmax = Math.max(vmax, v2);
+                        if (q.rest[i] > 0) slow++;
+                        if (q.rest[i] >= 0.1f) asleepish++;
+                    }
+                    System.err.printf(Locale.ROOT, "  trace t=%.2f active=%d settled=%d slow=%d rest>=0.1s=%d vmax=%.3f settledTotal=%d woken dig/sand/water=%d/%d/%d%n",
+                            t, q.count, tier.settledCount(), slow, asleepish, Math.sqrt(vmax), tier.settledTotal(), tier.wokenDig, tier.wokenSand, tier.wokenWater);
+                }
                 if (tier.check(s.particles()) != 0) throw new IllegalStateException("sand not conserved at frame " + f + ": " + tier.check(s.particles()));
             }
             if (f >= Math.min(frames / 5, 30)) gpu += s.stats().gpuMillis;

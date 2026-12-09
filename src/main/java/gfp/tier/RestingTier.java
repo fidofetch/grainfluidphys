@@ -55,6 +55,8 @@ public final class RestingTier {
     private final java.util.List<SdfFn> pendingDigs = new java.util.ArrayList<>();
 
     private long settledTotal, wokenTotal, dugTotal;
+    /** Wakes by cause, for tracing: dig, moving sand, moving water. */
+    public long wokenDig, wokenSand, wokenWater;
     private final int initialSand;
     private final float band;
 
@@ -103,7 +105,7 @@ public final class RestingTier {
                 if (!alive[r]) continue;
                 float f = dig.eval(rx[r], ry[r], rz[r]);
                 if (f < 0 && digRemoves) { removeRecord(r); dugTotal++; markDirty(rx[r], ry[r], rz[r]); }
-                else if (f < digMargin && !wake[r]) { wake[r] = true; toWake++; }
+                else if (f < digMargin && !wake[r]) { wake[r] = true; toWake++; wokenDig++; }
             }
         }
         pendingDigs.clear();
@@ -116,10 +118,11 @@ public final class RestingTier {
             if (v2 < (p.mat[i] == Particles.WATER ? ww2 : w2)) continue;
             float reach = s + (float) Math.sqrt(v2) * frameDt + radius;
             final float xi = p.x[i], yi = p.y[i], zi = p.z[i], reach2 = reach * reach;
+            final boolean water = p.mat[i] == Particles.WATER;
             recHash.query(xi, yi, zi, reach, r -> {
                 if (!alive[r] || wake[r]) return;
                 float dx = rx[r] - xi, dy = ry[r] - yi, dz = rz[r] - zi;
-                if (dx * dx + dy * dy + dz * dz < reach2) { wake[r] = true; cnt[0]++; }
+                if (dx * dx + dy * dy + dz * dz < reach2) { wake[r] = true; cnt[0]++; if (water) wokenWater++; else wokenSand++; }
             });
         }
         toWake += cnt[0];
