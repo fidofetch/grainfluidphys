@@ -109,6 +109,7 @@ public final class RestingTier {
         Particles p = solver.particles();
         int n = p.count;
         long t0 = System.nanoTime();
+        frame++;
         activeHash.clear();
         for (int i = 0; i < n; i++) activeHash.insert(i, p.x[i], p.y[i], p.z[i]);
 
@@ -168,6 +169,8 @@ public final class RestingTier {
         float near = 1.6f * s, near2 = near * near;
         for (int i = 0; i < n; i++) {
             if (p.mat[i] != Particles.SAND || p.rest[i] < restTime) continue;
+            // grains that stay on the surface would be retested every frame; spread the test over 8 frames
+            if (((i + frame) & 7) != 0) continue;
             prm.gravityAt(p.x[i], p.y[i], p.z[i], g);
             float gl = (float) Math.sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
             final float ux = -g[0] / gl, uy = -g[1] / gl, uz = -g[2] / gl;
@@ -242,6 +245,7 @@ public final class RestingTier {
     }
 
     private final PointHash wokenHash;
+    private int frame;
 
     /**
      * Settling window, positional part: an active grain may have sunk slightly into the settled bed (the bed is a

@@ -16,7 +16,7 @@ import java.util.function.Function;
 public final class Scenes {
     private Scenes() {}
 
-    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater", "sanddig");
+    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater", "sanddig", "sandfield");
 
     public static Scene create(String name, float scale) {
         return switch (name) {
@@ -25,6 +25,7 @@ public final class Scenes {
             case "cave" -> caveBreach(scale);
             case "sandwater" -> sandWater(scale);
             case "sanddig" -> sandDig(scale);
+            case "sandfield" -> sandField(scale);
             default -> throw new IllegalArgumentException("unknown scene " + name + ", expected one of " + NAMES);
         };
     }
@@ -91,6 +92,37 @@ public final class Scenes {
             }
             return all == 0 ? 0 : (double) in / all;
         });
+        return s;
+    }
+
+    /**
+     * A wide bed of old, resting sand (10 m x 10 m x 0.6 m at scale 1) with a shaft dug into it at t = 1 s.
+     * Measures what the resting tier saves where most material has long been still: without the tier every
+     * grain is a sleeping particle; with it, everything below the surface sits in the SDF. The bed starts on a
+     * plain lattice (stable for sleeping grains) and already asleep.
+     */
+    static Scene sandField(float scale) {
+        SimParams prm = new SimParams();
+        float L = 10f * scale;
+        SdfFn solid = SdfFn.walls(0, 0, 0, L, 3, L);
+        SdfGrid world = SdfGrid.bake(-0.2f, -0.2f, -0.2f, L + 0.2f, 3.2f, L + 0.2f, 0.05f, solid);
+        Particles p = new Particles(1024);
+        p.fillBox(0.0f, 0.0f, 0.0f, L, 0.6f, L, prm.spacing(), Particles.SAND, 5, 0f);
+        for (int i = 0; i < p.count; i++) p.rest[i] = 5f;
+        Scene s = new Scene("sandfield", "Wide resting sand bed, a shaft dug into it at 1 s", world, p, prm, 4f);
+        float c = L / 2;
+        s.event(1.0f, "dig a shaft into the bed", () -> world.carve(SdfFn.cylinderY(c, c, 0.5f, 0.05f, 3f)));
+        s.metric("sandInShaftFrac", (sc, q) -> {
+            int in = 0, all = 0;
+            for (int i = 0; i < q.count; i++) {
+                if (q.mat[i] != Particles.SAND) continue;
+                all++;
+                float dx = q.x[i] - c, dz = q.z[i] - c;
+                if (dx * dx + dz * dz < 0.25f) in++;
+            }
+            return all == 0 ? 0 : (double) in / all;
+        });
+        s.metric("bedTopY", (sc, q) -> percentileY(q, Particles.SAND, 0.99));
         return s;
     }
 
