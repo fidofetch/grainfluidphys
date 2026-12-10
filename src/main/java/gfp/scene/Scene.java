@@ -23,6 +23,12 @@ public final class Scene {
     final List<Event> events = new ArrayList<>();
     final List<Metric> metrics = new ArrayList<>();
     private int nextEvent;
+    /** Far-field water (the basin graph), for scenes that show it; rebuilt by the scene on every world edit. */
+    public gfp.tier.BasinGraph basins;
+    /** Called each frame with dt by viewers (rain and similar sources for the basin scene). */
+    public java.util.function.DoubleConsumer tick;
+    /** Scene-specific status for the window title. */
+    public java.util.function.Supplier<String> status;
 
     Scene(String name, String description, SdfGrid world, Particles particles, SimParams params, float duration) {
         this.name = name; this.description = description; this.world = world;

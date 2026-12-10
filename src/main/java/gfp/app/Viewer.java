@@ -23,6 +23,7 @@ import static org.lwjgl.opengl.GL45C.*;
  *
  * Keys: 1-4 scene, TAB cycle solver (A, C, CG = C on the GPU), SPACE pause, E fire next scene event (dig the cave shaft),
  * R reset, D dig at the look point, mouse drag to orbit, wheel to zoom.
+ * Basin scene (7): W pour 5 m³ into the first pocket, K toggle rain, X see water through the ground.
  * Args: [scene] [A|C|CG] [scale]
  */
 public final class Viewer {
@@ -37,7 +38,9 @@ public final class Viewer {
     private float scale = 1f;
     private Scene scene;
     private ActiveSolver solver;
-    private boolean paused;
+    private boolean paused, xray;
+    private float[] basinPts = new float[3 * 4096];
+    private final int[] basinCount = new int[1];
     private float simTime;
 
     // -Dgfp.screenshot=file.png [-Dgfp.screenshotFrame=N] saves frame N and exits (for docs and checks)
@@ -75,13 +78,19 @@ public final class Viewer {
         while (!glfwWindowShouldClose(win)) {
             if (!paused) {
                 for (String e : scene.fireEvents(simTime)) System.out.println("event: " + e);
-                solver.stepFrame(1f / 60f);
+                if (solver != null) solver.stepFrame(1f / 60f);
+                if (scene.tick != null) scene.tick.accept(1f / 60f);
                 simTime += 1f / 60f;
             }
             draw();
-            ActiveSolver.Stats st = solver.stats();
-            glfwSetWindowTitle(win, String.format(Locale.ROOT, "%s | %s | %d particles | %.1f ms/frame | %d substeps | t=%.2f s%s",
-                    scene.name, solver.name(), solver.particles().count, st.frameMillis, st.substeps, simTime, paused ? " | paused" : ""));
+            if (solver != null) {
+                ActiveSolver.Stats st = solver.stats();
+                glfwSetWindowTitle(win, String.format(Locale.ROOT, "%s | %s | %d particles | %.1f ms/frame | %d substeps | t=%.2f s%s",
+                        scene.name, solver.name(), solver.particles().count, st.frameMillis, st.substeps, simTime, paused ? " | paused" : ""));
+            } else {
+                glfwSetWindowTitle(win, String.format(Locale.ROOT, "%s | %s | t=%.1f s%s%s", scene.name,
+                        scene.status != null ? scene.status.get() : "", simTime, xray ? " | x-ray" : "", paused ? " | paused" : ""));
+            }
             if (shotPath != null && ++frame == shotFrame) { screenshot(shotPath); break; }
             glfwSwapBuffers(win);
             glfwPollEvents();
@@ -92,11 +101,13 @@ public final class Viewer {
     private void load() {
         if (solver instanceof gfp.sim.gpu.GpuPbdSolver g) g.dispose();
         scene = Scenes.create(sceneName, scale);
-        solver = Bench.solver(solverId);
-        solver.init(scene.particles, scene.world, scene.params);
+        if (scene.particles.count > 0) {
+            solver = Bench.solver(solverId);
+            solver.init(scene.particles, scene.world, scene.params);
+        } else solver = null;
         simTime = 0;
         SdfGrid w = scene.world;
-        tx = (w.ox + w.maxX()) / 2; ty = 1.5f; tz = (w.oz + w.maxZ()) / 2;
+        tx = (w.ox + w.maxX()) / 2; ty = scene.basins != null ? 4f : 1.5f; tz = (w.oz + w.maxZ()) / 2;
         dist = Math.max(w.maxX() - w.ox, w.maxZ() - w.oz) * 1.3f;
         uploadedVersion = -1;
     }
@@ -111,6 +122,10 @@ public final class Viewer {
                 case GLFW_KEY_R -> load();
                 case GLFW_KEY_E -> { String e = scene.fireNextEvent(); if (e != null) System.out.println("event: " + e); }
                 case GLFW_KEY_D -> scene.world.carve(gfp.sdf.SdfFn.sphere(tx, ty, tz, 0.6f));
+                case GLFW_KEY_W -> Scenes.pourRequest += 5;
+                case GLFW_KEY_K -> Scenes.rain = !Scenes.rain;
+                case GLFW_KEY_X -> xray = !xray;
+                case GLFW_KEY_5, GLFW_KEY_6, GLFW_KEY_7 -> { sceneName = Scenes.NAMES.get(key - GLFW_KEY_1); load(); }
                 case GLFW_KEY_1, GLFW_KEY_2, GLFW_KEY_3, GLFW_KEY_4 -> {
                     sceneName = Scenes.NAMES.get(key - GLFW_KEY_1); load();
                 }
@@ -186,6 +201,8 @@ public final class Viewer {
         glBindVertexArray(vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
+        if (scene.basins != null) drawBasins(vp, view, fov);
+        if (solver == null) return;
         // particles
         Particles p = solver.particles();
         if (partBuf == null || partBuf.capacity() < p.count * 4) partBuf = BufferUtils.createFloatBuffer(Math.max(1024, p.count * 8));
@@ -207,6 +224,31 @@ public final class Viewer {
         glUniform1f(glGetUniformLocation(partProg, "uRadius"), scene.params.spacing() * 0.6f);
         glUniform1f(glGetUniformLocation(partProg, "uScale"), height / (2f * (float) Math.tan(fov / 2)));
         glDrawArrays(GL_POINTS, 0, p.count);
+        glDisableVertexArrayAttrib(vao, 0);
+    }
+
+    /** The basin graph's stored water, one water sprite per wet cell. */
+    private void drawBasins(float[] vp, float[] view, float fov) {
+        basinPts = scene.basins.waterPoints(basinPts, basinCount);
+        int n = basinCount[0];
+        if (n == 0) return;
+        if (partBuf == null || partBuf.capacity() < n * 4) partBuf = BufferUtils.createFloatBuffer(n * 8);
+        partBuf.clear();
+        for (int i = 0; i < n; i++) partBuf.put(basinPts[3 * i]).put(basinPts[3 * i + 1]).put(basinPts[3 * i + 2]).put(0f);
+        partBuf.flip();
+        glNamedBufferData(vbo, partBuf, GL_STREAM_DRAW);
+        glVertexArrayVertexBuffer(vao, 0, vbo, 0, 16);
+        glEnableVertexArrayAttrib(vao, 0);
+        glVertexArrayAttribFormat(vao, 0, 4, GL_FLOAT, false, 0);
+        glVertexArrayAttribBinding(vao, 0, 0);
+        glUseProgram(partProg);
+        glUniformMatrix4fv(glGetUniformLocation(partProg, "uViewProj"), false, vp);
+        glUniformMatrix4fv(glGetUniformLocation(partProg, "uView"), false, view);
+        glUniform1f(glGetUniformLocation(partProg, "uRadius"), scene.basins.H * 0.6f);
+        glUniform1f(glGetUniformLocation(partProg, "uScale"), height / (2f * (float) Math.tan(fov / 2)));
+        if (xray) glDisable(GL_DEPTH_TEST);
+        glDrawArrays(GL_POINTS, 0, n);
+        if (xray) glEnable(GL_DEPTH_TEST);
         glDisableVertexArrayAttrib(vao, 0);
     }
 

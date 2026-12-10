@@ -29,6 +29,7 @@ public final class Bench {
 
     public static void main(String[] args) throws IOException {
         List<String> scenes = new ArrayList<>(Scenes.NAMES);
+        scenes.remove("basins"); // no particles: a viewer scene for the far field
         List<String> solvers = List.of("A", "C");
         float scale = 1f;
         int threads = 0;

@@ -533,6 +533,49 @@ public final class BasinGraph {
         return g;
     }
 
+    /**
+     * Points for drawing the stored water, one per wet cell (x, y, z): the cell centre when the cell is
+     * under the surface, lowered to sit just under the surface in the top cell. Flat height only; with
+     * radial height every point is a cell centre. Returns the number of points written (out grows as needed).
+     */
+    public float[] waterPoints(float[] out, int[] count) {
+        double[] lv = new double[nNodes];
+        Arrays.fill(lv, Double.NaN);
+        for (int a = 1; a < nNodes; a++) if (water[a] > 0) lv[a] = level(a);
+        int k = 0;
+        for (int c = 0; c < frac.length; c++) {
+            if (frac[c] == 0 || owner[c] <= 0) continue;
+            int node = owner[c];
+            while (pit[node] && water[node] <= 0 && parent[node] > 0) node = parent[node];
+            double l = lv[node];
+            if (Double.isNaN(l) || l <= hgt[c] - H * 0.5) continue;
+            if (k + 3 > out.length) out = Arrays.copyOf(out, Math.max(1024, out.length * 2));
+            float y = cy(c);
+            if (l < hgt[c] + H * 0.5 && height.at(0, 1, 0) == 1) y = (float) (l - H * 0.5);
+            out[k++] = cx(c); out[k++] = y; out[k++] = cz(c);
+        }
+        count[0] = k / 3;
+        return out;
+    }
+
+    /** Water held in cells whose centre is below height h (a partly filled cell counts by its depth). */
+    public double waterBelow(double h) {
+        double[] lv = new double[nNodes];
+        Arrays.fill(lv, Double.NaN);
+        for (int a = 1; a < nNodes; a++) if (water[a] > 0) lv[a] = level(a);
+        double v = 0;
+        for (int c = 0; c < frac.length; c++) {
+            if (frac[c] == 0 || owner[c] <= 0 || hgt[c] >= h) continue;
+            int node = owner[c];
+            while (pit[node] && water[node] <= 0 && parent[node] > 0) node = parent[node];
+            double l = lv[node];
+            if (Double.isNaN(l)) continue;
+            double f = (l - (hgt[c] - H * 0.5)) / H;
+            if (f > 0) v += cellVolume(c) * Math.min(1, f);
+        }
+        return v;
+    }
+
     /** Short description for logs and tests. */
     public String describe() {
         StringBuilder sb = new StringBuilder();

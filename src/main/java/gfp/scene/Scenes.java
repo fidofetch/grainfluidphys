@@ -4,6 +4,7 @@ import gfp.sdf.SdfFn;
 import gfp.sdf.SdfGrid;
 import gfp.sim.Particles;
 import gfp.sim.SimParams;
+import gfp.tier.BasinGraph;
 
 import java.util.List;
 import java.util.function.Function;
@@ -16,7 +17,7 @@ import java.util.function.Function;
 public final class Scenes {
     private Scenes() {}
 
-    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater", "sanddig", "sandfield");
+    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater", "sanddig", "sandfield", "basins");
 
     public static Scene create(String name, float scale) {
         return switch (name) {
@@ -26,6 +27,7 @@ public final class Scenes {
             case "sandwater" -> sandWater(scale);
             case "sanddig" -> sandDig(scale);
             case "sandfield" -> sandField(scale);
+            case "basins" -> basins();
             default -> throw new IllegalArgumentException("unknown scene " + name + ", expected one of " + NAMES);
         };
     }
@@ -130,6 +132,61 @@ public final class Scenes {
      * A 1 m deep pool sits above a sealed cave. At t = 1 s a shaft is dug from the pool floor into the
      * cave. Tests: dry cave below water, terrain edits, breach flooding, pressure-driven flow.
      */
+    /** Rain toggle for the basin scene (viewer key K). */
+    public static volatile boolean rain;
+    /** One-shot pour request for the basin scene (viewer key W), m³. */
+    public static volatile double pourRequest;
+
+    /**
+     * The far-field water on its own (no particles): a pool over a sealed cave, and two pockets joined
+     * over a ridge, cut into ground at y = 6 that runs out of the grid on every side. E digs a shaft from
+     * the pool into the cave; W pours 5 m³ into the first pocket; K toggles heavy rain (1 cm/s) on the
+     * whole area. Water spilling onto the open ground leaves at the edges.
+     */
+    static Scene basins() {
+        float L = 12f, top = 8f, H = 0.25f;
+        SdfFn ground = SdfFn.box(L / 2, 2, L / 2, L, 4, L);                       // solid up to y = 6
+        SdfFn pool = SdfFn.box(4, 6, 4, 2, 2, 2);                                // floor y = 4, 4 x 4 m
+        SdfFn cave = SdfFn.box(4, 1.8f, 4, 1.5f, 1, 1.5f);                         // y 0.8..2.8, sealed
+        SdfFn pocketA = SdfFn.box(8.75f, 5.5f, 3.25f, 1.25f, 2.5f, 1.25f);         // floor y = 3
+        SdfFn pocketB = SdfFn.box(8.75f, 6, 6.75f, 1.25f, 1.5f, 1.25f);            // floor y = 4.5
+        SdfFn channel = SdfFn.box(8.75f, 6.1f, 5, 0.75f, 0.9f, 0.6f);              // ridge at y = 5.2
+        SdfFn solid = ground.minus(pool).minus(cave).minus(pocketA).minus(pocketB).minus(channel);
+        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, top + 0.4f, L + 0.4f, 0.1f, solid);
+        SimParams prm = new SimParams();
+        Scene s = new Scene("basins", "Basin graph: pool over a sealed cave, two pockets over a ridge", world,
+                new Particles(1), prm, 1e9f);
+        SdfFn field = world::sample;
+        s.basins = BasinGraph.over(field, BasinGraph.flat(), 0, 0, 0, L, top, L, H);
+        s.basins.pour(4, 7, 4, 25);
+        s.basins.pour(8.75f, 7, 3.25f, 8);
+        double[] out = {0}, rained = {0}, poured = {33}, rebuildMs = {0};
+        java.util.Random rnd = new java.util.Random(1);
+        world.addEditListener((shape, carve) -> {
+            long t0 = System.nanoTime();
+            s.basins = s.basins.rebuild(field);
+            out[0] += s.basins.takeOutflow();
+            rebuildMs[0] = (System.nanoTime() - t0) / 1e6;
+        });
+        s.event(1e8f, "dig shaft from the pool into the cave", () -> world.carve(SdfFn.cylinderY(4, 4, 0.4f, 2.6f, 4.2f)));
+        s.tick = dt -> {
+            if (pourRequest > 0) { s.basins.pour(8.75f, 7, 3.25f, pourRequest); poured[0] += pourRequest; pourRequest = 0; }
+            if (rain) {
+                double v = 0.01 * dt * L * L / 64;   // 1 cm/s over the area, in 64 drops a frame
+                for (int d = 0; d < 64; d++) {
+                    s.basins.pour(rnd.nextFloat() * L, top - 0.1f, rnd.nextFloat() * L, v);
+                    rained[0] += v;
+                }
+            }
+            out[0] += s.basins.takeOutflow();
+        };
+        s.status = () -> String.format(java.util.Locale.ROOT,
+                "stored %.1f m3 | in cave %.1f m3 | left at edges %.1f m3 | poured %.1f rain %.1f | rebuild %.0f ms%s",
+                s.basins.totalWater(), s.basins.waterBelow(2.8), out[0], poured[0], rained[0], rebuildMs[0],
+                rain ? " | RAIN" : "");
+        return s;
+    }
+
     static Scene caveBreach(float scale) {
         SimParams prm = new SimParams();
         float L = 6f * scale;
