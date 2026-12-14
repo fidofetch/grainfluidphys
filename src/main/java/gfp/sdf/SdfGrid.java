@@ -8,7 +8,7 @@ package gfp.sdf;
  * {@link #gradient}, plus {@link #carve} and {@link #build} for dynamic terrain, so swapping in the
  * game's own SDF later means implementing those calls.
  */
-public final class SdfGrid {
+public final class SdfGrid implements Field {
     public final float ox, oy, oz;   // world position of sample (0,0,0)
     public final float h;            // spacing between samples
     public final int nx, ny, nz;
@@ -19,10 +19,12 @@ public final class SdfGrid {
     /** Settled sand written by the resting tier ({@link #NONE} where there is none). Digging carves it too. */
     public final float[] sand;
     public static final float NONE = 1e3f;
-    /** Called after every carve or build, so the resting tier can wake or remove what the edit touched. */
-    public interface EditListener { void edited(SdfFn shape, boolean carve); }
     private final java.util.List<EditListener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
-    public void addEditListener(EditListener l) { listeners.add(l); }
+    @Override public void addEditListener(EditListener l) { listeners.add(l); }
+    @Override public float spacing() { return h; }
+    @Override public float minX() { return ox; }
+    @Override public float minY() { return oy; }
+    @Override public float minZ() { return oz; }
     /** Incremented on every edit, so renderers and caches know to refresh. */
     private volatile int version;
 

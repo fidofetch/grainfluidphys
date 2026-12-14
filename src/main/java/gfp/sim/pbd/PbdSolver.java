@@ -1,6 +1,6 @@
 package gfp.sim.pbd;
 
-import gfp.sdf.SdfGrid;
+import gfp.sdf.Field;
 import gfp.sim.ActiveSolver;
 import gfp.sim.Par;
 import gfp.sim.Particles;
@@ -18,7 +18,7 @@ import gfp.sim.SimParams;
  */
 public final class PbdSolver implements ActiveSolver {
     private Particles p;
-    private SdfGrid world;
+    private Field world;
     private SimParams prm;
     private Par par;
     private HashGrid hash;
@@ -40,7 +40,7 @@ public final class PbdSolver implements ActiveSolver {
     @Override public String name() { return "C: PBF + PBD grains"; }
 
     @Override
-    public void init(Particles particles, SdfGrid world, SimParams params) {
+    public void init(Particles particles, Field world, SimParams params) {
         this.p = particles; this.world = world; this.prm = params;
         this.par = new Par(params.threads);
         s = params.spacing();

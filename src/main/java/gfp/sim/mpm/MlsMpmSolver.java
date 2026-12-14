@@ -2,7 +2,7 @@ package gfp.sim.mpm;
 
 import gfp.math.Mat3;
 import gfp.math.Svd3;
-import gfp.sdf.SdfGrid;
+import gfp.sdf.Field;
 import gfp.sim.ActiveSolver;
 import gfp.sim.Par;
 import gfp.sim.Particles;
@@ -23,7 +23,7 @@ import java.util.Arrays;
  */
 public final class MlsMpmSolver implements ActiveSolver {
     private Particles p;
-    private SdfGrid world;
+    private Field world;
     private SimParams prm;
     private Par par;
     private final SparseGrid grid = new SparseGrid();
@@ -48,7 +48,7 @@ public final class MlsMpmSolver implements ActiveSolver {
     @Override public String name() { return "A: MLS-MPM"; }
 
     @Override
-    public void init(Particles particles, SdfGrid world, SimParams params) {
+    public void init(Particles particles, Field world, SimParams params) {
         this.p = particles; this.world = world; this.prm = params;
         this.par = new Par(params.threads);
         dx = params.dx; invDx = 1f / dx;

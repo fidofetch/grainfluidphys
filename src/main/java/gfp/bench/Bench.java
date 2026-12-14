@@ -53,6 +53,7 @@ public final class Bench {
         System.out.println("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
         for (String sceneName : scenes) {
             for (String sv : solvers) {
+                if (Scenes.needsGpu(sceneName) && !sv.equalsIgnoreCase("CG")) { System.err.println("  skip " + sceneName + "/" + sv + ": GPU only"); continue; }
                 Result r = run(sceneName, sv, scale, threads, seconds, true);
                 System.out.printf(Locale.ROOT, "| %s | %s | %d | %.1f | %.1f | %s | %.1f | %.3f / %.3f | %s |%n",
                         sceneName, r.solver, r.particles, r.avgMs, r.p95Ms, r.gpuMs > 0 ? String.format(Locale.ROOT, "%.2f", r.gpuMs) : "-",
@@ -84,9 +85,11 @@ public final class Bench {
     public static Result run(String sceneName, String solverId, float scale, int threads, float seconds, boolean log) {
         Scene scene = Scenes.create(sceneName, scale);
         scene.params.threads = threads;
+        if (scene.hasBodies() && !solverId.equalsIgnoreCase("CG"))
+            throw new IllegalArgumentException(sceneName + " has rigid bodies, which only the GPU solver (CG) has");
         ActiveSolver s = solver(solverId);
         s.init(scene.particles, scene.world, scene.params);
-        gfp.tier.RestingTier tier = RESTING ? new gfp.tier.RestingTier(scene.world, scene.params, scene.particles) : null;
+        gfp.tier.RestingTier tier = RESTING ? new gfp.tier.RestingTier((gfp.sdf.SdfGrid) scene.world, scene.params, scene.particles) : null;
         double tierMs = 0, activeSum = 0;
         int startCount = scene.particles.count;
         float dur = seconds > 0 ? seconds : scene.duration;
@@ -96,10 +99,11 @@ public final class Bench {
         double sub = 0, comp = 0, compMax = 0, gpu = 0;
         float t = 0;
         for (int f = 0; f < frames; f++) {
-            for (String e : scene.fireEvents(t)) if (log) System.err.printf(Locale.ROOT, "  [%s/%s t=%.2f] %s%n", sceneName, solverId, t, e);
-            s.stepFrame(dt);
+            long f0 = System.nanoTime();
+            for (String e : scene.step(s, t, dt)) if (log) System.err.printf(Locale.ROOT, "  [%s/%s t=%.2f] %s%n", sceneName, solverId, t, e);
+            double stepMs = (System.nanoTime() - f0) / 1e6 - scene.lastEventMs;
             t += dt;
-            ms[f] = s.stats().frameMillis;
+            ms[f] = stepMs;   // the solver frame plus emitters, sinks and probes
             if (tier != null) {
                 long t0 = System.nanoTime();
                 tier.update(s, dt);
@@ -133,6 +137,7 @@ public final class Bench {
         Arrays.sort(timed);
         double avg = Arrays.stream(timed).average().orElse(0);
         double p95 = timed.length == 0 ? 0 : timed[(int) (0.95 * (timed.length - 1))];
+        s.particles();   // final copy back from the GPU before it is released
         if (s instanceof gfp.sim.gpu.GpuPbdSolver g) {
             if (Boolean.getBoolean("gfp.profile")) {
                 double[] st = g.stageMillis();

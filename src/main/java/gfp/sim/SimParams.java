@@ -44,8 +44,8 @@ public final class SimParams {
     public int maxSubsteps = 64;
 
     // Path C
-    public int pbdSubsteps = 4;
-    public int pbdIterations = 4;
+    public int pbdSubsteps = Integer.getInteger("gfp.substeps", 4);
+    public int pbdIterations = Integer.getInteger("gfp.iterations", 4);
     public float pbdStaticFriction = 0.3f;
     public float pbdKineticFriction = 0.2f;
     /** Sand slower than this (m/s) is held still for the substep. */
