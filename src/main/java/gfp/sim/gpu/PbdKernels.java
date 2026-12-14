@@ -24,7 +24,9 @@ final class PbdKernels {
                 vec4 k4;          // sleep velocity, sleep substeps, shock k, unused
                 uvec4 u0;         // particle count, hash table mask, neighbour cap, table size
             };
-            layout(std430, binding = 0) buffer Pos   { vec4 pos[]; };    // xyz, material (0 water, 1 sand)
+            // a rigid body: centre and orientation (solved), kinematic target, particle range, inverse mass
+            struct Body { vec4 c; vec4 q; vec4 tc; vec4 tq; uvec4 info; vec4 m; };   // info: first id, count, kinematic
+            layout(std430, binding = 0) buffer Pos   { vec4 pos[]; };    // xyz, material (0 water, 1 sand, 2 + b body b)
             layout(std430, binding = 1) buffer Vel   { vec4 vel[]; };    // xyz, slow substep count
             layout(std430, binding = 2) buffer Pred  { vec4 pred[]; };   // xyz, height against gravity (shock propagation)
             layout(std430, binding = 3) buffer Delta { vec4 delta[]; };  // per-pass correction / scratch velocity
@@ -40,6 +42,11 @@ final class PbdKernels {
             layout(std430, binding = 13) buffer PosT  { vec4 posT[]; };   // reorder targets
             layout(std430, binding = 14) buffer VelT  { vec4 velT[]; };
             layout(std430, binding = 15) buffer PredT { vec4 predT[]; };
+            layout(std430, binding = 17) buffer Ids   { uint ids[]; };    // body particle id (its rest-shape slot), or ~0
+            layout(std430, binding = 18) buffer IdsT  { uint idsT[]; };
+            layout(std430, binding = 19) buffer Where { uint where[]; };  // current index of each body particle id
+            layout(std430, binding = 20) buffer Rest0 { vec4 rest0[]; };  // body-frame offset of each body particle id
+            layout(std430, binding = 21) buffer Bodies { Body bodies[]; };
 
             #define N        u0.x
             #define MASK     u0.y
@@ -85,7 +92,10 @@ final class PbdKernels {
             }
             float poly6(float r2) { float d = KH * KH - r2; return d > 0.0 ? k1.x * d * d * d : 0.0; }
             float spikyGrad(float r) { float d = KH - r; return d > 0.0 ? k1.y * d * d : 0.0; }
-            bool isSand(uint i) { return pos[i].w > 0.5; }
+            bool isWater(uint i) { return pos[i].w < 0.5; }
+            bool isSand(uint i) { float w = pos[i].w; return w > 0.5 && w < 1.5; }
+            bool isBody(uint i) { return pos[i].w > 1.5; }
+            uint bodyOf(uint i) { return uint(pos[i].w - 1.5); }
             // sand that has been still for the sleep time: it stays put and skips its own updates,
             // but still acts as an obstacle for its neighbours
             bool asleep(uint i) { return vel[i].w >= k4.y; }
@@ -219,6 +229,9 @@ final class PbdKernels {
                 posT[k] = pos[src];
                 velT[k] = vel[src];
                 predT[k] = pred[src];
+                uint id = ids[src];
+                idsT[k] = id;
+                if (id != 0xFFFFFFFFu) where[id] = k;
             }
             """);
 
@@ -231,7 +244,7 @@ final class PbdKernels {
     static final String NEIGHBOURS = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                bool sandI = isSand(i);
+                bool sandI = isSand(i), waterI = isWater(i);
                 if (sandI && asleep(i)) { nbrCount[i] = 0u; return; }
                 vec3 xi = pred[i].xyz;
                 ivec3 ci = cellOf(xi);
@@ -256,8 +269,8 @@ final class PbdKernels {
                         if (r2 < r2max && count < CAP) {
                             nbr[count * N + i] = j; count++;
                             bool sandJ = isSand(j);
-                            if (sandI && !sandJ) wet = true;
-                            if (!sandI && sandJ) atomicOr(flags[j], 1u);
+                            if (sandI && isWater(j)) wet = true;
+                            if (waterI && sandJ) atomicOr(flags[j], 1u);
                             if (mover && sandJ && r2 < touch2 && asleep(j)) vel[j].w = 0.0;
                         }
                     }
@@ -309,7 +322,7 @@ final class PbdKernels {
     static final String LAMBDA = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                if (isSand(i)) { lamRho[i] = vec2(0, 0); return; }
+                if (isSand(i)) { lamRho[i] = vec2(0, 0); return; }   // water and body particles have a density constraint
                 vec3 xi = pred[i].xyz;
                 float rho = k2.x, gsum = 0.0;
                 vec3 gi = vec3(0);
@@ -339,11 +352,20 @@ final class PbdKernels {
     static final String CORRECT_APPLY = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                if (isSand(i) && asleep(i)) { delta[i] = vec4(pos[i].xyz, pred[i].w); return; }
+                float wI = pos[i].w;
+                bool sandI = wI > 0.5 && wI < 1.5, bodyI = wI > 1.5;
+                if (sandI && asleep(i)) { delta[i] = vec4(pos[i].xyz, pred[i].w); return; }
                 vec3 xi = pred[i].xyz;
                 vec3 a = vec3(0);
                 uint c = nbrCount[i];
-                if (!isSand(i)) {
+                uint bI = 0u;
+                float invMI = sandI ? k3.w : 1.0;   // inverse mass relative to water
+                if (bodyI) {
+                    bI = bodyOf(i);
+                    invMI = bodies[bI].m.x;
+                    if (invMI == 0.0) { delta[i] = pred[i]; return; }   // kinematic: shape matching sets it
+                }
+                if (!sandI && !bodyI) {
                     float li = lamRho[i].x;
                     for (uint k = 0u; k < c; k++) {
                         uint j = nbr[k * N + i];
@@ -359,40 +381,57 @@ final class PbdKernels {
                     if (l > lim) a *= lim / l;
                 } else {
                     uint cnt = 0u;
-                    bool wetI = (flags[i] & 1u) != 0u;
+                    vec3 ap = vec3(0);   // water pressure on a body particle (not averaged with contacts)
+                    bool wetI = sandI && (flags[i] & 1u) != 0u;
                     float muS = wetI ? k3.x * 1.4 : k3.x, muK = wetI ? k3.y * 1.4 : k3.y;
                     vec3 dxi = xi - pos[i].xyz;
-                    float invMS = k3.w;
                     for (uint k = 0u; k < c; k++) {
                         uint j = nbr[k * N + i];
-                        bool jSand = isSand(j);
-                        float rest = jSand ? SPACING : 0.9 * SPACING;
+                        float wJ = pos[j].w;
+                        bool jSand = wJ > 0.5 && wJ < 1.5, jBody = wJ > 1.5, jWater = wJ < 0.5;
+                        if (bodyI && jBody && bodyOf(j) == bI) continue;   // own particles: shape matching
                         vec3 d = xi - pred[j].xyz;
                         float r = length(d);
                         if (r < 1e-9) continue;
+                        if (bodyI && jWater) {
+                            // two-way coupling: the body particle takes its mass share of water j's density
+                            // correction (Macklin et al. 2014, section 7.1: solids join the fluid density constraint)
+                            float ratio = poly6(r * r) / k2.y;
+                            float scorr = -k2.z * ratio * ratio * ratio * ratio;   // the same pair term water gets, so momentum balances
+                            ap += invMI * (lamRho[i].x + lamRho[j].x + scorr) * spikyGrad(r) / (r * k1.z) * d;
+                            continue;
+                        }
                         vec3 n = d / r;
+                        float rest = jWater ? 0.9 * SPACING : SPACING;
                         float wi;
-                        if (jSand) wi = shockShare(i, j);
-                        else wi = invMS / (invMS + 1.0);
+                        if (sandI && jSand) wi = shockShare(i, j);
+                        else {
+                            // a sleeping grain or a kinematic body does not move: i takes the whole correction
+                            float invMJ = jWater ? 1.0 : (jSand ? (asleep(j) ? 0.0 : k3.w) : bodies[bodyOf(j)].m.x);
+                            wi = invMI / (invMI + invMJ);
+                        }
                         if (r < rest) {
                             float pen = rest - r;
                             a += wi * pen * n;
                             cnt++;
-                            if (jSand) {
+                            if (!jWater) {
                                 vec3 rel = dxi - (pred[j].xyz - pos[j].xyz);
                                 vec3 t = rel - dot(rel, n) * n;
                                 float tl = length(t);
                                 float sc = tl < muS * pen ? 1.0 : min(muK * pen / max(tl, 1e-12), 1.0);
                                 a -= wi * sc * t;
                             }
-                        } else if (jSand && wetI && (flags[j] & 1u) != 0u && r < rest * 1.2) {
+                        } else if (sandI && jSand && wetI && (flags[j] & 1u) != 0u && r < rest * 1.2) {
                             a -= k2.w * (r - rest) * wi * n;
                             cnt++;
                         }
                     }
                     a *= cnt > 0u ? min(1.0, 1.5 / float(cnt)) : 0.0;
+                    float lim = 0.5 * SPACING, l = length(ap);
+                    if (l > lim) ap *= lim / l;
+                    a += ap;
                 }
-                // collision with the world SDF (Coulomb friction for sand)
+                // collision with the world SDF (Coulomb friction for sand and bodies)
                 vec3 x = xi + a;
                 float f = sdf(x);
                 if (f < RADIUS * 4.0) {
@@ -400,7 +439,7 @@ final class PbdKernels {
                     float phi = f / gm - RADIUS;
                     if (phi < 0.0) {
                         x -= phi * n;
-                        if (isSand(i)) {
+                        if (sandI || bodyI) {
                             vec3 rel = x - pos[i].xyz;
                             vec3 t = rel - dot(rel, n) * n;
                             float tl = length(t), pen = -phi;
@@ -424,12 +463,12 @@ final class PbdKernels {
                 vec3 xi = pred[i].xyz, x0 = pos[i].xyz;
                 vec3 v = (xi - x0) / DT;
                 bool sandI = isSand(i);
-                if (!sandI) {
+                if (isWater(i)) {
                     vec3 acc = vec3(0);
                     uint c = nbrCount[i];
                     for (uint k = 0u; k < c; k++) {
                         uint j = nbr[k * N + i];
-                        if (isSand(j)) continue;
+                        if (!isWater(j)) continue;
                         vec3 pj = pred[j].xyz;
                         vec3 d = xi - pj;
                         acc += ((pj - pos[j].xyz) / DT - v) * (poly6(dot(d, d)) / k2.x);
@@ -466,7 +505,7 @@ final class PbdKernels {
                     r.x = dot(v, v);
                     if (isnan(r.x) || isinf(r.x)) r.x = 1e30;
                     float rho = lamRho[i].y;
-                    if (!isSand(i) && rho > 0.9 * k1.z) { r.y = max(rho / k1.z, 1.0); r.z = 1.0; }
+                    if (isWater(i) && rho > 0.9 * k1.z) { r.y = max(rho / k1.z, 1.0); r.z = 1.0; }
                 }
                 red[lid] = r;
                 barrier();
@@ -475,6 +514,79 @@ final class PbdKernels {
                     barrier();
                 }
                 if (lid == 0u) part[gl_WorkGroupID.x] = vec4(red[0], 0);
+            }
+            """;
+
+    /**
+     * Shape matching, one workgroup per rigid body: the best rigid fit (centre c, rotation R) to the body's
+     * corrected particles, then every particle goes to c + R r0. The rotation is extracted from
+     * A = sum (x - c) r0^T with the iteration of Müller et al. 2016 ("A robust method to extract the rotational
+     * part of deformations"), warm-started from the last one. A kinematic body goes to its target pose instead.
+     */
+    static final String SHAPE_MATCH = HEADER + """
+            layout(local_size_x = 256) in;
+            shared vec3 red3[256];
+            shared float redA[256 * 9];
+            shared vec3 sc;
+            shared vec4 sq;
+            mat3 quatToMat(vec4 q) {
+                float x = q.x, y = q.y, z = q.z, w = q.w;
+                return mat3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w),
+                            2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w),
+                            2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y));
+            }
+            vec4 quatMul(vec4 a, vec4 b) { return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz)); }
+            vec4 extractRotation(mat3 A, vec4 q) {
+                for (int it = 0; it < 20; it++) {
+                    mat3 R = quatToMat(q);
+                    vec3 om = (cross(R[0], A[0]) + cross(R[1], A[1]) + cross(R[2], A[2]))
+                            / (abs(dot(R[0], A[0]) + dot(R[1], A[1]) + dot(R[2], A[2])) + 1e-9);
+                    float w = length(om);
+                    if (w < 1e-9) break;
+                    q = normalize(quatMul(vec4(om / w * sin(0.5 * w), cos(0.5 * w)), q));
+                }
+                return q;
+            }
+            void main() {
+                uint b = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
+                uint first = bodies[b].info.x, count = bodies[b].info.y, end = first + count;
+                vec3 c; vec4 q;
+                if (bodies[b].info.z != 0u) {
+                    c = bodies[b].tc.xyz; q = bodies[b].tq;
+                    if (lid == 0u) { bodies[b].c = vec4(c, 0.0); bodies[b].q = q; }
+                }
+                else {
+                    vec3 cPrev = bodies[b].c.xyz;   // sums are taken relative to it, for float precision far from the origin
+                    vec3 s = vec3(0);
+                    for (uint id = first + lid; id < end; id += 256u) s += pred[where[id]].xyz - cPrev;
+                    red3[lid] = s;
+                    barrier();
+                    for (uint o = 128u; o > 0u; o >>= 1) { if (lid < o) red3[lid] += red3[lid + o]; barrier(); }
+                    c = cPrev + red3[0] / float(count);
+                    mat3 A = mat3(0.0);
+                    for (uint id = first + lid; id < end; id += 256u) A += outerProduct(pred[where[id]].xyz - c, rest0[id].xyz);
+                    for (int e = 0; e < 9; e++) redA[lid * 9u + uint(e)] = A[e / 3][e % 3];
+                    barrier();
+                    for (uint o = 128u; o > 0u; o >>= 1) {
+                        if (lid < o) for (int e = 0; e < 9; e++) redA[lid * 9u + uint(e)] += redA[(lid + o) * 9u + uint(e)];
+                        barrier();
+                    }
+                    if (lid == 0u) {
+                        mat3 S;
+                        for (int e = 0; e < 9; e++) S[e / 3][e % 3] = redA[e];
+                        vec4 qn = extractRotation(S, bodies[b].q);
+                        bodies[b].c = vec4(c, 0.0);
+                        bodies[b].q = qn;
+                        sq = qn;
+                    }
+                    barrier();
+                    q = sq;
+                }
+                mat3 R = quatToMat(q);
+                for (uint id = first + lid; id < end; id += 256u) {
+                    uint k = where[id];
+                    pred[k].xyz = c + R * rest0[id].xyz;
+                }
             }
             """;
 }

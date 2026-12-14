@@ -19,7 +19,10 @@ import java.util.function.Function;
 public final class Scenes {
     private Scenes() {}
 
-    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater", "sanddig", "sandfield", "basins");
+    public static final List<String> NAMES = List.of("dambreak", "sandpile", "cave", "sandwater", "sanddig", "sandfield", "basins", "float");
+
+    /** Scenes with rigid bodies, which only the GPU solver has. */
+    public static boolean needsGpu(String name) { return name.equals("float") || name.startsWith("voxel"); }
 
     public static Scene create(String name, float scale) {
         return switch (name) {
@@ -30,8 +33,44 @@ public final class Scenes {
             case "sanddig" -> sandDig(scale);
             case "sandfield" -> sandField(scale);
             case "basins" -> basins();
-            default -> throw new IllegalArgumentException("unknown scene " + name + ", expected one of " + NAMES);
+            case "float" -> floatTest(scale);
+            default -> {
+                if (name.startsWith("voxel")) yield VoxelWorld.create(name, scale);
+                throw new IllegalArgumentException("unknown scene " + name + ", expected one of " + NAMES + " or voxel[-station]");
+            }
         };
+    }
+
+    /**
+     * Rigid bodies in a still tank: two crates (500 and 800 kg/m³) should float with 50% and 80% of their 0.6 m
+     * height under the surface (Archimedes), and a 2600 kg/m³ ball should sink to the floor.
+     */
+    static Scene floatTest(float scale) {
+        SimParams prm = new SimParams();
+        float L = 4f * scale, W = 3f * scale, D = 1.2f;
+        SdfFn solid = SdfFn.walls(0, 0, 0, L, 3, W);
+        Field world = bakeWorld(-0.4f, -0.4f, -0.4f, L + 0.4f, 3.4f, W + 0.4f, SDF_H, solid);
+        Particles p = new Particles(1024);
+        float s = prm.spacing();
+        // water everywhere except where the bodies start, which are above the surface
+        p.fillBox(0.0f, 0.0f, 0.0f, L, D, W, s, Particles.WATER, 7, 0f);
+        float hc = Float.parseFloat(System.getProperty("gfp.crate", "0.3"));   // crate half size
+        gfp.sim.RigidBody c5 = p.addBox(L * 0.3f, D + hc + 0.15f, W * 0.3f, hc, hc, hc, s, 500, null);
+        gfp.sim.RigidBody c8 = p.addBox(L * 0.7f, D + hc + 0.15f, W * 0.35f, hc, hc, hc, s, 800, null);
+        gfp.sim.RigidBody ball = p.addBall(L * 0.5f, D + 0.8f, W * 0.7f, 0.3f, s, 2600);
+        Scene sc = new Scene("float", "Two crates float, a stone sinks", world, p, prm, 8f);
+        Scene.Metric surface = (q, r) -> {
+            float[] ys = new float[r.count];
+            int n = 0;
+            for (int i = 0; i < r.count; i++) if (r.mat[i] == Particles.WATER) ys[n++] = r.y[i];
+            java.util.Arrays.sort(ys, 0, n);
+            return n == 0 ? 0 : ys[(int) (0.995 * (n - 1))] + s / 2;
+        };
+        sc.metric("surfaceY", surface);
+        sc.metric("draft500", (q, r) -> surface.measure(q, r) - (c5.cy - hc));
+        sc.metric("draft800", (q, r) -> surface.measure(q, r) - (c8.cy - hc));
+        sc.metric("ballBottomY", (q, r) -> ball.cy - 0.3f);
+        return sc;
     }
 
     private static final float SDF_H = 0.1f;

@@ -78,8 +78,8 @@ public final class Viewer {
         load();
         while (!glfwWindowShouldClose(win)) {
             if (!paused) {
-                for (String e : scene.fireEvents(simTime)) System.out.println("event: " + e);
-                if (solver != null) solver.stepFrame(1f / 60f);
+                if (solver != null) { for (String e : scene.step(solver, simTime, 1f / 60f)) System.out.println("event: " + e); }
+                else for (String e : scene.fireEvents(simTime)) System.out.println("event: " + e);
                 if (scene.tick != null) scene.tick.accept(1f / 60f);
                 simTime += 1f / 60f;
             }

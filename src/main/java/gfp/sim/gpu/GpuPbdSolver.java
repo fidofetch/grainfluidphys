@@ -3,6 +3,7 @@ package gfp.sim.gpu;
 import gfp.sdf.Field;
 import gfp.sim.ActiveSolver;
 import gfp.sim.Particles;
+import gfp.sim.RigidBody;
 import gfp.sim.SimParams;
 import org.lwjgl.BufferUtils;
 
@@ -30,14 +31,20 @@ public final class GpuPbdSolver implements ActiveSolver {
 
     private int n, tableSize, blocks;
     private int ubo;
-    private final int[] ssbo = new int[17];
+    private final int[] ssbo = new int[22];
     private int pPredictCount, pScanLocal, pScanBlocks, pScanAdd, pScatter, pNbr,
-            pReorder, pStab, pStabApply, pLambda, pCorrectApply, pXsphFinish, pStats;
+            pReorder, pStab, pStabApply, pLambda, pCorrectApply, pXsphFinish, pStats, pShape;
     /** CPU copy of the particles is stale (the GPU has stepped since the last readback). */
     private boolean cpuStale;
     private FloatBuffer readPart;
     private int timerQuery;
     private FloatBuffer readPos, readVel, readLam;
+    private java.nio.IntBuffer readIds;
+    /** Rigid bodies: count, first body-particle id of each, total body particles. */
+    private int nb, bodyParticles;
+    private int[] bodyFirst;
+    private float simTime;
+    private FloatBuffer bodyRead;
     private float rho0;
     private float[] uniforms = new float[40];
 
@@ -61,6 +68,8 @@ public final class GpuPbdSolver implements ActiveSolver {
         pCorrectApply = compile(PbdKernels.CORRECT_APPLY);
         pXsphFinish = compile(PbdKernels.XSPH_FINISH);
         pStats = compile(PbdKernels.STATS);
+        pShape = compile(PbdKernels.SHAPE_MATCH);
+        initBodies();
 
         ubo = glCreateBuffers();
         glNamedBufferStorage(ubo, 160, GL_DYNAMIC_STORAGE_BIT);
@@ -76,20 +85,24 @@ public final class GpuPbdSolver implements ActiveSolver {
 
     /** Buffers for up to {@code cap} particles; the hash table is sized from the capacity. */
     private void allocate(int cap) {
-        for (int b = 0; b < ssbo.length; b++) if (ssbo[b] != 0) glDeleteBuffers(ssbo[b]);
+        for (int b = 0; b < 19; b++) if (ssbo[b] != 0) glDeleteBuffers(ssbo[b]);
         capacity = cap;
         tableSize = Integer.highestOneBit(Math.max(cap * 2, 1 << 16) - 1) << 1;
         blocks = (tableSize + PbdKernels.SCAN_WG - 1) / PbdKernels.SCAN_WG;
         long n4 = 16L * cap;
         long groups = (cap + PbdKernels.WG - 1) / PbdKernels.WG;
-        long[] sizes = {n4, n4, n4, n4, 8L * cap, 4L * tableSize, 4L * tableSize, 4L * cap, 4L * cap * NBR_CAP, 4L * cap, 4L * cap, 4L * Math.max(blocks, 1), 8L * cap, n4, n4, n4, 16L * groups};
+        long bp = Math.max(1, bodyParticles), bodies = Math.max(1, nb);
+        long[] sizes = {n4, n4, n4, n4, 8L * cap, 4L * tableSize, 4L * tableSize, 4L * cap, 4L * cap * NBR_CAP, 4L * cap, 4L * cap, 4L * Math.max(blocks, 1), 8L * cap, n4, n4, n4, 16L * groups,
+                4L * cap, 4L * cap, 4L * bp, 16L * bp, 96L * bodies};
         for (int b = 0; b < ssbo.length; b++) {
+            if (b >= 19 && ssbo[b] != 0) { glBindBufferBase(GL_SHADER_STORAGE_BUFFER, b, ssbo[b]); continue; }   // body data survives a grow
             ssbo[b] = glCreateBuffers();
             glNamedBufferStorage(ssbo[b], sizes[b], GL_DYNAMIC_STORAGE_BIT);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, b, ssbo[b]);
         }
         readPos = BufferUtils.createFloatBuffer(4 * cap);
         readVel = BufferUtils.createFloatBuffer(4 * cap);
+        readIds = BufferUtils.createIntBuffer(cap);
         readLam = BufferUtils.createFloatBuffer(2 * cap);
         readPart = BufferUtils.createFloatBuffer((int) (4 * groups));
     }
@@ -99,16 +112,110 @@ public final class GpuPbdSolver implements ActiveSolver {
     public void reload() {
         n = p.count;
         if (n > capacity || capacity == 0) allocate(Math.max(Math.max(n, 1), capacity * 3 / 2));
-        FloatBuffer pos = BufferUtils.createFloatBuffer(4 * Math.max(n, 1)), vel = BufferUtils.createFloatBuffer(4 * Math.max(n, 1));
-        for (int i = 0; i < n; i++) {
-            pos.put(p.x[i]).put(p.y[i]).put(p.z[i]).put(p.mat[i]);
-            vel.put(p.vx[i]).put(p.vy[i]).put(p.vz[i]).put(Math.round(p.rest[i] / lastDt));
-        }
-        if (n > 0) {
-            glNamedBufferSubData(ssbo[0], 0, pos.flip());
-            glNamedBufferSubData(ssbo[1], 0, vel.flip());
-        }
+        upload(p, 0, n, 0);
         cpuStale = false;
+    }
+
+    /** Uploads particles [from, from + count) of src to GPU slots starting at {@code at}. */
+    private void upload(Particles src, int from, int count, int at) {
+        if (count <= 0) return;
+        FloatBuffer pos = BufferUtils.createFloatBuffer(4 * count), vel = BufferUtils.createFloatBuffer(4 * count);
+        java.nio.IntBuffer ids = BufferUtils.createIntBuffer(count);
+        for (int i = from; i < from + count; i++) {
+            float w = src.mat[i] == Particles.BODY ? 2 + src.body[i] : src.mat[i];
+            pos.put(src.x[i]).put(src.y[i]).put(src.z[i]).put(w);
+            vel.put(src.vx[i]).put(src.vy[i]).put(src.vz[i]).put(Math.round(src.rest[i] / lastDt));
+            ids.put(src.mat[i] == Particles.BODY ? src.bodySlot[i] : -1);
+        }
+        glNamedBufferSubData(ssbo[0], 16L * at, pos.flip());
+        glNamedBufferSubData(ssbo[1], 16L * at, vel.flip());
+        glNamedBufferSubData(ssbo[17], 4L * at, ids.flip());
+    }
+
+    /**
+     * Adds an emitter's particles at the end of the GPU set without touching the rest (a full reload copies
+     * every particle). Grows the buffers through one readback when they are full.
+     */
+    @Override
+    public void append(Particles batch) {
+        if (batch.count == 0) return;
+        if (n + batch.count > capacity) {
+            particles();
+            for (int i = 0; i < batch.count; i++) {
+                int q = p.add(batch.x[i], batch.y[i], batch.z[i], batch.mat[i]);
+                p.vx[q] = batch.vx[i]; p.vy[q] = batch.vy[i]; p.vz[q] = batch.vz[i];
+            }
+            reload();
+            return;
+        }
+        upload(batch, 0, batch.count, n);
+        n += batch.count;
+        cpuStale = true;
+    }
+
+    /**
+     * Rigid bodies: gives each body particle its slot in its body's rest shape (offsets from the centre of mass
+     * at the start), and uploads the rest shapes and the body table.
+     */
+    private void initBodies() {
+        nb = p.bodies.size();
+        bodyFirst = new int[nb + 1];
+        for (int b = 0; b < nb; b++) bodyFirst[b + 1] = bodyFirst[b] + p.bodies.get(b).particleCount;
+        bodyParticles = bodyFirst[nb];
+        if (nb == 0) return;
+        int[] next = new int[nb];
+        double[] cx = new double[nb], cy = new double[nb], cz = new double[nb];
+        for (int i = 0; i < p.count; i++) {
+            if (p.mat[i] != Particles.BODY) continue;
+            int b = p.body[i];
+            if (p.bodySlot[i] < 0) p.bodySlot[i] = bodyFirst[b] + next[b]++;
+            cx[b] += p.x[i]; cy[b] += p.y[i]; cz[b] += p.z[i];
+        }
+        FloatBuffer rest = BufferUtils.createFloatBuffer(4 * bodyParticles);
+        float[] r0 = new float[4 * bodyParticles];
+        for (int b = 0; b < nb; b++) { int c = p.bodies.get(b).particleCount; cx[b] /= c; cy[b] /= c; cz[b] /= c; }
+        for (int i = 0; i < p.count; i++) {
+            if (p.mat[i] != Particles.BODY) continue;
+            int b = p.body[i], id = p.bodySlot[i];
+            r0[4 * id] = (float) (p.x[i] - cx[b]); r0[4 * id + 1] = (float) (p.y[i] - cy[b]); r0[4 * id + 2] = (float) (p.z[i] - cz[b]);
+        }
+        rest.put(r0).flip();
+        ssbo[19] = glCreateBuffers(); glNamedBufferStorage(ssbo[19], 4L * bodyParticles, GL_DYNAMIC_STORAGE_BIT);
+        ssbo[20] = glCreateBuffers(); glNamedBufferStorage(ssbo[20], rest, GL_DYNAMIC_STORAGE_BIT);
+        FloatBuffer tab = BufferUtils.createFloatBuffer(24 * nb);
+        for (int b = 0; b < nb; b++) {
+            RigidBody rb = p.bodies.get(b);
+            rb.cx = (float) cx[b]; rb.cy = (float) cy[b]; rb.cz = (float) cz[b];
+            float[] t = {rb.cx, rb.cy, rb.cz, 0, 0, 0, 0, 1};
+            if (rb.kinematic()) { float[] o = new float[7]; rb.motion.pose(0, o); t = new float[]{o[0], o[1], o[2], 0, o[3], o[4], o[5], o[6]}; }
+            tab.put(new float[]{rb.cx, rb.cy, rb.cz, 0, 0, 0, 0, 1});
+            tab.put(t);
+            tab.put(Float.intBitsToFloat(bodyFirst[b])).put(Float.intBitsToFloat(rb.particleCount)).put(Float.intBitsToFloat(rb.kinematic() ? 1 : 0)).put(0);
+            tab.put(rb.inverseMassRel(prm.waterDensity)).put(0).put(0).put(0);
+        }
+        ssbo[21] = glCreateBuffers(); glNamedBufferStorage(ssbo[21], tab.flip(), GL_DYNAMIC_STORAGE_BIT);
+        bodyRead = BufferUtils.createFloatBuffer(24 * nb);
+    }
+
+    /** Kinematic bodies: target pose for the end of the coming substep. */
+    private void uploadTargets(float t) {
+        float[] o = new float[7];
+        for (int b = 0; b < nb; b++) {
+            RigidBody rb = p.bodies.get(b);
+            if (!rb.kinematic()) continue;
+            rb.motion.pose(t, o);
+            glNamedBufferSubData(ssbo[21], 96L * b + 32, new float[]{o[0], o[1], o[2], 0, o[3], o[4], o[5], o[6]});
+        }
+    }
+
+    private void readBodies() {
+        if (nb == 0) return;
+        glGetNamedBufferSubData(ssbo[21], 0, bodyRead.clear());
+        for (int b = 0; b < nb; b++) {
+            RigidBody rb = p.bodies.get(b);
+            rb.cx = bodyRead.get(24 * b); rb.cy = bodyRead.get(24 * b + 1); rb.cz = bodyRead.get(24 * b + 2);
+            rb.qx = bodyRead.get(24 * b + 4); rb.qy = bodyRead.get(24 * b + 5); rb.qz = bodyRead.get(24 * b + 6); rb.qw = bodyRead.get(24 * b + 7);
+        }
     }
 
     /** The same constants as the CPU solver, from a perfect lattice. */
@@ -193,6 +300,7 @@ public final class GpuPbdSolver implements ActiveSolver {
         uploadUniforms(dt);
         glBeginQuery(GL_TIME_ELAPSED, timerQuery);
         for (int s = 0; s < sub; s++) {
+            if (nb > 0) uploadTargets(simTime + (s + 1) * dt);
             substep();
             if (PROFILE) {
                 long prev = glGetQueryObjecti64(stageQ[0], GL_QUERY_RESULT);
@@ -208,6 +316,8 @@ public final class GpuPbdSolver implements ActiveSolver {
         glEndQuery(GL_TIME_ELAPSED);
         cpuStale = true;
         readStats();
+        readBodies();
+        simTime += frameDt;
         if (ALWAYS_READBACK) readBack();
         stats.substeps = sub;
         stats.frameMillis = (System.nanoTime() - t0) / 1e6;
@@ -241,6 +351,7 @@ public final class GpuPbdSolver implements ActiveSolver {
         // the reordered copies become the live buffers
         for (int b = 0; b < 3; b++) { int t = ssbo[b]; ssbo[b] = ssbo[13 + b]; ssbo[13 + b] = t; }
         for (int b = 0; b < 3; b++) { glBindBufferBase(GL_SHADER_STORAGE_BUFFER, b, ssbo[b]); glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 13 + b, ssbo[13 + b]); }
+        swap(17, 18);
         run(pNbr, n);
         stage(2);
         for (int it = 0; it < 2; it++) { run(pStab, n); run(pStabApply, n); }
@@ -249,6 +360,7 @@ public final class GpuPbdSolver implements ActiveSolver {
             run(pLambda, n);
             run(pCorrectApply, n);
             swap(2, 3);   // the pass wrote the new prediction into delta
+            if (nb > 0) { glUseProgram(pShape); glDispatchCompute(nb, 1, 1); barrier(); }
         }
         stage(4);
         run(pXsphFinish, n);
@@ -313,9 +425,14 @@ public final class GpuPbdSolver implements ActiveSolver {
         if (n == 0) return;
         glGetNamedBufferSubData(ssbo[0], 0, readPos.clear().limit(4 * n));
         glGetNamedBufferSubData(ssbo[1], 0, readVel.clear().limit(4 * n));
+        glGetNamedBufferSubData(ssbo[17], 0, readIds.clear().limit(n));
+        p.ensureCapacity(n);
+        p.count = n;
         for (int i = 0; i < n; i++) {
             p.x[i] = readPos.get(4 * i); p.y[i] = readPos.get(4 * i + 1); p.z[i] = readPos.get(4 * i + 2);
-            p.mat[i] = (byte) Math.round(readPos.get(4 * i + 3));   // particles are reordered on the GPU
+            float w = readPos.get(4 * i + 3);   // particles are reordered on the GPU
+            if (w > 1.5f) { p.mat[i] = Particles.BODY; p.body[i] = Math.round(w) - 2; p.bodySlot[i] = readIds.get(i); }
+            else { p.mat[i] = (byte) Math.round(w); p.body[i] = -1; p.bodySlot[i] = -1; }
             float vx = readVel.get(4 * i), vy = readVel.get(4 * i + 1), vz = readVel.get(4 * i + 2);
             p.vx[i] = vx; p.vy[i] = vy; p.vz[i] = vz;
             p.rest[i] = readVel.get(4 * i + 3) * lastDt;

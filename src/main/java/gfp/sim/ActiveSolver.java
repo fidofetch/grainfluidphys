@@ -24,6 +24,24 @@ public interface ActiveSolver {
      */
     void reload();
 
+    /** Adds the particles of {@code batch} (an emitter's output; no bodies) to the simulation. */
+    default void append(Particles batch) {
+        Particles p = particles();
+        for (int i = 0; i < batch.count; i++) {
+            int q = p.add(batch.x[i], batch.y[i], batch.z[i], batch.mat[i]);
+            p.vx[q] = batch.vx[i]; p.vy[q] = batch.vy[i]; p.vz[q] = batch.vz[i];
+        }
+        reload();
+    }
+
+    /** Removes particles (never body particles) for which {@code drop} is true; returns how many. */
+    default int removeIf(java.util.function.IntPredicate drop) {
+        Particles p = particles();
+        int r = p.removeIf(drop);
+        if (r > 0) reload();
+        return r;
+    }
+
     /** Diagnostics for the last frame. */
     Stats stats();
 
