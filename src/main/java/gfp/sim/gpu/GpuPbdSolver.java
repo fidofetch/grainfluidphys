@@ -1,6 +1,6 @@
 package gfp.sim.gpu;
 
-import gfp.sdf.SdfGrid;
+import gfp.sdf.Field;
 import gfp.sim.ActiveSolver;
 import gfp.sim.Particles;
 import gfp.sim.SimParams;
@@ -23,12 +23,12 @@ public final class GpuPbdSolver implements ActiveSolver {
     private static final int NBR_CAP = 64;
 
     private Particles p;
-    private SdfGrid world;
+    private Field world;
+    private GpuField field;
     private SimParams prm;
     private final Stats stats = new Stats();
 
     private int n, tableSize, blocks;
-    private int sdfTex, sdfVersion = -1;
     private int ubo;
     private final int[] ssbo = new int[17];
     private int pPredictCount, pScanLocal, pScanBlocks, pScanAdd, pScatter, pNbr,
@@ -44,8 +44,9 @@ public final class GpuPbdSolver implements ActiveSolver {
     @Override public String name() { return "C: PBF + PBD grains (GPU)"; }
 
     @Override
-    public void init(Particles particles, SdfGrid world, SimParams params) {
+    public void init(Particles particles, Field world, SimParams params) {
         this.p = particles; this.world = world; this.prm = params;
+        field = GpuField.of(world);
         n = p.count;
         pPredictCount = compile(PbdKernels.PREDICT_COUNT);
         pScanLocal = compile(PbdKernels.SCAN_LOCAL);
@@ -140,8 +141,8 @@ public final class GpuPbdSolver implements ActiveSolver {
         prm.gravityAt(0, 0, 0, g);
         float gl = prm.radialGravity ? Math.abs(prm.gravity) : 0;
         float[] u = {
-                world.ox, world.oy, world.oz, world.h,
-                world.nx, world.ny, world.nz, 0,
+                world.minX(), world.minY(), world.minZ(), world.spacing(),
+                0, 0, 0, 0,
                 prm.radialGravity ? 0 : g[0], prm.radialGravity ? 0 : g[1], prm.radialGravity ? 0 : g[2], prm.radialGravity ? 1 : 0,
                 prm.centerX, prm.centerY, prm.centerZ, gl,
                 h, s, radius, 0,                     // dt set per substep
@@ -160,34 +161,6 @@ public final class GpuPbdSolver implements ActiveSolver {
         for (int i = 0; i < 36; i++) b.putFloat(uniforms[i]);
         b.putInt(n).putInt(tableSize - 1).putInt(NBR_CAP).putInt(tableSize);
         glNamedBufferSubData(ubo, 0, b.flip());
-    }
-
-    private void uploadSdf() {
-        if (world.version() == sdfVersion) return;
-        int[] box = world.takeDirty();
-        if (sdfTex == 0) box = new int[]{0, 0, 0, world.nx - 1, world.ny - 1, world.nz - 1};
-        if (sdfTex == 0) {
-            sdfTex = glCreateTextures(GL_TEXTURE_3D);
-            glTextureStorage3D(sdfTex, 1, GL_R32F, world.nx, world.ny, world.nz);
-            glTextureParameteri(sdfTex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTextureParameteri(sdfTex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-        }
-        if (box != null) {
-            // upload only the changed box: rows of the CPU array, with the full grid as the unpack pitch
-            int w = box[3] - box[0] + 1, hgt = box[4] - box[1] + 1, dep = box[5] - box[2] + 1;
-            int first = world.idx(box[0], box[1], box[2]);
-            int span = world.idx(box[3], box[4], box[5]) - first + 1;
-            FloatBuffer fb = BufferUtils.createFloatBuffer(span).put(world.d, first, span).flip();
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, world.nx);
-            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, world.ny);
-            glTextureSubImage3D(sdfTex, 0, box[0], box[1], box[2], w, hgt, dep, GL_RED, GL_FLOAT, fb);
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
-        }
-        sdfVersion = world.version();
     }
 
     /**
@@ -212,8 +185,8 @@ public final class GpuPbdSolver implements ActiveSolver {
     public void stepFrame(float frameDt) {
         long t0 = System.nanoTime();
         bindAll();
-        uploadSdf();
-        glBindTextureUnit(0, sdfTex);
+        field.sync();
+        field.bind();
         int sub = prm.pbdSubsteps;
         float dt = frameDt / sub;
         lastDt = dt;
@@ -349,9 +322,9 @@ public final class GpuPbdSolver implements ActiveSolver {
         }
     }
 
-    private static int compile(String src) {
+    private int compile(String src) {
         int sh = glCreateShader(GL_COMPUTE_SHADER);
-        src = PbdKernels.prune(src);
+        src = PbdKernels.prune(src.replace("#FIELD#", field.glsl()));
         glShaderSource(sh, src);
         glCompileShader(sh);
         if (glGetShaderi(sh, GL_COMPILE_STATUS) == 0) {
@@ -372,7 +345,7 @@ public final class GpuPbdSolver implements ActiveSolver {
     public void dispose() {
         for (int b : ssbo) glDeleteBuffers(b);
         glDeleteBuffers(ubo);
-        if (sdfTex != 0) glDeleteTextures(sdfTex);
+        field.dispose();
         glDeleteQueries(timerQuery);
     }
 }

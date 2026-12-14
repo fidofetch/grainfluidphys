@@ -86,7 +86,7 @@ public final class Bench {
         scene.params.threads = threads;
         ActiveSolver s = solver(solverId);
         s.init(scene.particles, scene.world, scene.params);
-        gfp.tier.RestingTier tier = RESTING ? new gfp.tier.RestingTier(scene.world, scene.params, scene.particles) : null;
+        gfp.tier.RestingTier tier = RESTING ? new gfp.tier.RestingTier((gfp.sdf.SdfGrid) scene.world, scene.params, scene.particles) : null;
         double tierMs = 0, activeSum = 0;
         int startCount = scene.particles.count;
         float dur = seconds > 0 ? seconds : scene.duration;

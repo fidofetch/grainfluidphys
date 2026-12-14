@@ -3,7 +3,8 @@ package gfp.app;
 import gfp.bench.Bench;
 import gfp.scene.Scene;
 import gfp.scene.Scenes;
-import gfp.sdf.SdfGrid;
+import gfp.sdf.Field;
+import gfp.sim.gpu.GpuField;
 import gfp.sim.ActiveSolver;
 import gfp.sim.Particles;
 import gfp.sim.mpm.MlsMpmSolver;
@@ -29,8 +30,8 @@ import static org.lwjgl.opengl.GL45C.*;
 public final class Viewer {
     private long win;
     private int width = 1600, height = 900;
-    private int sdfProg, partProg, vao, vbo, sdfTex;
-    private int uploadedVersion = -1;
+    private int sdfProg = 0, partProg, vao, vbo;
+    private GpuField field;
     private FloatBuffer partBuf;
 
     private String sceneName = "cave";
@@ -106,10 +107,13 @@ public final class Viewer {
             solver.init(scene.particles, scene.world, scene.params);
         } else solver = null;
         simTime = 0;
-        SdfGrid w = scene.world;
-        tx = (w.ox + w.maxX()) / 2; ty = scene.basins != null ? 4f : 1.5f; tz = (w.oz + w.maxZ()) / 2;
-        dist = Math.max(w.maxX() - w.ox, w.maxZ() - w.oz) * 1.3f;
-        uploadedVersion = -1;
+        Field w = scene.world;
+        tx = (w.minX() + w.maxX()) / 2; ty = scene.basins != null ? 4f : 1.5f; tz = (w.minZ() + w.maxZ()) / 2;
+        dist = Math.max(w.maxX() - w.minX(), w.maxZ() - w.minZ()) * 1.3f;
+        if (field != null) field.dispose();
+        field = GpuField.of(w);
+        if (sdfProg != 0) glDeleteProgram(sdfProg);
+        sdfProg = program(Shaders.FULLSCREEN_VS, Shaders.SDF_FS.replace("#FIELD#", field.glsl()));
     }
 
     private void installInput() {
@@ -149,33 +153,15 @@ public final class Viewer {
     // ------------------------------------------------------------------ GL
 
     private void initGl() {
-        sdfProg = program(Shaders.FULLSCREEN_VS, Shaders.SDF_FS);
         partProg = program(Shaders.PARTICLE_VS, Shaders.PARTICLE_FS);
         vao = glCreateVertexArrays();
         vbo = glCreateBuffers();
         glEnable(GL_PROGRAM_POINT_SIZE);
         glEnable(GL_DEPTH_TEST);
-        sdfTex = glCreateTextures(GL_TEXTURE_3D);
-    }
-
-    private void uploadSdf() {
-        SdfGrid w = scene.world;
-        if (w.version() == uploadedVersion) return;
-        glDeleteTextures(sdfTex);
-        sdfTex = glCreateTextures(GL_TEXTURE_3D);
-        glTextureStorage3D(sdfTex, 1, GL_R32F, w.nx, w.ny, w.nz);
-        FloatBuffer fb = BufferUtils.createFloatBuffer(w.d.length).put(w.d).flip();
-        glTextureSubImage3D(sdfTex, 0, 0, 0, 0, w.nx, w.ny, w.nz, GL_RED, GL_FLOAT, fb);
-        glTextureParameteri(sdfTex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTextureParameteri(sdfTex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTextureParameteri(sdfTex, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-        uploadedVersion = w.version();
     }
 
     private void draw() {
-        uploadSdf();
+        field.sync();
         glViewport(0, 0, width, height);
         glClearColor(0.62f, 0.72f, 0.82f, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -189,15 +175,14 @@ public final class Viewer {
         float[] inv = invert(vp);
 
         // terrain
-        SdfGrid w = scene.world;
+        Field w = scene.world;
         glUseProgram(sdfProg);
-        glBindTextureUnit(0, sdfTex);
+        field.bind();
         glUniformMatrix4fv(glGetUniformLocation(sdfProg, "uInvViewProj"), false, inv);
         glUniformMatrix4fv(glGetUniformLocation(sdfProg, "uViewProj"), false, vp);
         glUniform3f(glGetUniformLocation(sdfProg, "uEye"), eye[0], eye[1], eye[2]);
-        glUniform3f(glGetUniformLocation(sdfProg, "uOrigin"), w.ox, w.oy, w.oz);
-        glUniform3f(glGetUniformLocation(sdfProg, "uSize"), (w.nx - 1) * w.h, (w.ny - 1) * w.h, (w.nz - 1) * w.h);
-        glUniform3f(glGetUniformLocation(sdfProg, "uDims"), w.nx, w.ny, w.nz);
+        glUniform3f(glGetUniformLocation(sdfProg, "uOrigin"), w.minX(), w.minY(), w.minZ());
+        glUniform3f(glGetUniformLocation(sdfProg, "uSize"), w.maxX() - w.minX(), w.maxY() - w.minY(), w.maxZ() - w.minZ());
         glBindVertexArray(vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 

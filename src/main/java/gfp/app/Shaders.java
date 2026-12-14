@@ -22,15 +22,9 @@ final class Shaders {
             #version 450 core
             in vec2 vNdc;
             out vec4 color;
-            layout(binding = 0) uniform sampler3D uSdf;
             uniform mat4 uInvViewProj, uViewProj;
-            uniform vec3 uEye, uOrigin, uSize, uDims;
-
-            float sdf(vec3 p) {
-                vec3 t = (p - uOrigin) / uSize;
-                vec3 uvw = t * (uDims - 1.0) / uDims + 0.5 / uDims;
-                return texture(uSdf, uvw).r;
-            }
+            uniform vec3 uEye, uOrigin, uSize;
+            #FIELD#
             vec3 normalAt(vec3 p) {
                 float e = 0.05;
                 return normalize(vec3(sdf(p + vec3(e,0,0)) - sdf(p - vec3(e,0,0)),

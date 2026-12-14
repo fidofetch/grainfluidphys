@@ -1,6 +1,6 @@
 package gfp.sim;
 
-import gfp.sdf.SdfGrid;
+import gfp.sdf.Field;
 
 /**
  * The active tier: full 3D simulation of moving water and granular material near the player.
@@ -11,7 +11,7 @@ public interface ActiveSolver {
     String name();
 
     /** Takes ownership of the particle set and the world SDF. Particle velocities may be non-zero. */
-    void init(Particles particles, SdfGrid world, SimParams params);
+    void init(Particles particles, Field world, SimParams params);
 
     /** Advances one rendered frame of {@code frameDt} seconds, sub-stepping as the method needs. */
     void stepFrame(float frameDt);

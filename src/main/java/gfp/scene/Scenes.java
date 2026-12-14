@@ -1,7 +1,9 @@
 package gfp.scene;
 
 import gfp.sdf.SdfFn;
+import gfp.sdf.Field;
 import gfp.sdf.SdfGrid;
+import gfp.world.BrickSdf;
 import gfp.sim.Particles;
 import gfp.sim.SimParams;
 import gfp.tier.BasinGraph;
@@ -34,12 +36,23 @@ public final class Scenes {
 
     private static final float SDF_H = 0.1f;
 
+    /**
+     * The world of a scene: a dense grid, or with -Dgfp.bricks=true the engine-like brick store (fp16,
+     * narrow band, sparse), so every scene can check that the bricks give the same physics.
+     */
+    static Field bakeWorld(float minX, float minY, float minZ, float maxX, float maxY, float maxZ, float h, SdfFn fn) {
+        if (!Boolean.getBoolean("gfp.bricks")) return SdfGrid.bake(minX, minY, minZ, maxX, maxY, maxZ, h, fn);
+        float bs = BrickSdf.CELLS * h;
+        return BrickSdf.bake(minX, minY, minZ, h, (int) Math.ceil((maxX - minX) / bs), (int) Math.ceil((maxY - minY) / bs),
+                (int) Math.ceil((maxZ - minZ) / bs), 0.5f, 1f, fn, (x, y, z, f) -> BrickSdf.ROCK);
+    }
+
     /** Classic dam break: water column collapses along a closed tank. Tests splash, waves, walls. */
     static Scene damBreak(float scale) {
         SimParams prm = new SimParams();
         float L = 6f * scale, H = 3f, W = 2f * scale;
         SdfFn solid = SdfFn.walls(0, 0, 0, L, H + 1, W);
-        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, H + 1.4f, W + 0.4f, SDF_H, solid);
+        Field world = bakeWorld(-0.4f, -0.4f, -0.4f, L + 0.4f, H + 1.4f, W + 0.4f, SDF_H, solid);
         Particles p = new Particles(1024);
         p.fillBox(0.05f, 0.05f, 0.05f, 1.5f * scale, 1.6f, W - 0.05f, prm.spacing(), Particles.WATER, 1);
         Scene s = new Scene("dambreak", "Water column collapses along a closed tank", world, p, prm, 3f);
@@ -57,7 +70,7 @@ public final class Scenes {
         SimParams prm = new SimParams();
         float L = 5f * scale;
         SdfFn solid = SdfFn.walls(0, 0, 0, L, 4, L);
-        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, 4.4f, L + 0.4f, SDF_H, solid);
+        Field world = bakeWorld(-0.4f, -0.4f, -0.4f, L + 0.4f, 4.4f, L + 0.4f, SDF_H, solid);
         Particles p = new Particles(1024);
         float c = L / 2, r = 0.6f * scale;
         p.fillBox(c - r, 0.02f, c - r, c + r, 2.0f, c + r, prm.spacing(), Particles.SAND, 2);
@@ -76,7 +89,7 @@ public final class Scenes {
         SimParams prm = new SimParams();
         float L = 5f * scale;
         SdfFn solid = SdfFn.walls(0, 0, 0, L, 4, L);
-        SdfGrid world = SdfGrid.bake(-0.2f, -0.2f, -0.2f, L + 0.2f, 4.2f, L + 0.2f, 0.05f, solid);
+        Field world = bakeWorld(-0.2f, -0.2f, -0.2f, L + 0.2f, 4.2f, L + 0.2f, 0.05f, solid);
         Particles p = new Particles(1024);
         float c = L / 2, r = 0.6f * scale;
         p.fillBox(c - r, 0.02f, c - r, c + r, 2.0f, c + r, prm.spacing(), Particles.SAND, 2);
@@ -107,7 +120,7 @@ public final class Scenes {
         SimParams prm = new SimParams();
         float L = 10f * scale;
         SdfFn solid = SdfFn.walls(0, 0, 0, L, 3, L);
-        SdfGrid world = SdfGrid.bake(-0.2f, -0.2f, -0.2f, L + 0.2f, 3.2f, L + 0.2f, 0.05f, solid);
+        Field world = bakeWorld(-0.2f, -0.2f, -0.2f, L + 0.2f, 3.2f, L + 0.2f, 0.05f, solid);
         Particles p = new Particles(1024);
         p.fillBox(0.0f, 0.0f, 0.0f, L, 0.6f, L, prm.spacing(), Particles.SAND, 5, 0f);
         for (int i = 0; i < p.count; i++) p.rest[i] = 2f;   // asleep, and just at the resting tier's settle time
@@ -152,7 +165,7 @@ public final class Scenes {
         SdfFn pocketB = SdfFn.box(8.75f, 6, 6.75f, 1.25f, 1.5f, 1.25f);            // floor y = 4.5
         SdfFn channel = SdfFn.box(8.75f, 6.1f, 5, 0.75f, 0.9f, 0.6f);              // ridge at y = 5.2
         SdfFn solid = ground.minus(pool).minus(cave).minus(pocketA).minus(pocketB).minus(channel);
-        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, top + 0.4f, L + 0.4f, 0.1f, solid);
+        Field world = bakeWorld(-0.4f, -0.4f, -0.4f, L + 0.4f, top + 0.4f, L + 0.4f, 0.1f, solid);
         SimParams prm = new SimParams();
         Scene s = new Scene("basins", "Basin graph: pool over a sealed cave, two pockets over a ridge", world,
                 new Particles(1), prm, 1e9f);
@@ -197,7 +210,7 @@ public final class Scenes {
         SdfFn pool = SdfFn.box(c, (poolFloor + 5) / 2, c, c - 0.3f, (5 - poolFloor) / 2, c - 0.3f);
         SdfFn cave = SdfFn.box(c, (caveTop + caveBottom) / 2, c, c - 0.8f, (caveTop - caveBottom) / 2, c - 0.8f);
         SdfFn solid = box.or(ground.minus(pool).minus(cave));
-        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, 5.4f, L + 0.4f, SDF_H, solid);
+        Field world = bakeWorld(-0.4f, -0.4f, -0.4f, L + 0.4f, 5.4f, L + 0.4f, SDF_H, solid);
         Particles p = new Particles(1024);
         p.fillBox(0.32f, poolFloor + 0.02f, 0.32f, L - 0.32f, poolFloor + 1.0f, L - 0.32f, prm.spacing(), Particles.WATER, 3);
         Scene s = new Scene("cave", "Pool above a sealed cave; a shaft is dug at t = 1 s", world, p, prm, 4f);
@@ -219,7 +232,7 @@ public final class Scenes {
         SimParams prm = new SimParams();
         float L = 6f * scale, W = 2f * scale;
         SdfFn solid = SdfFn.walls(0, 0, 0, L, 4, W);
-        SdfGrid world = SdfGrid.bake(-0.4f, -0.4f, -0.4f, L + 0.4f, 4.4f, W + 0.4f, SDF_H, solid);
+        Field world = bakeWorld(-0.4f, -0.4f, -0.4f, L + 0.4f, 4.4f, W + 0.4f, SDF_H, solid);
         Particles p = new Particles(1024);
         p.fillBox(0.05f, 0.05f, 0.05f, 1.4f * scale, 1.6f, W - 0.05f, prm.spacing(), Particles.WATER, 4);
         p.fillBox(L - 2.4f * scale, 0.02f, 0.05f, L - 0.05f, 0.8f, W - 0.05f, prm.spacing(), Particles.SAND, 5);

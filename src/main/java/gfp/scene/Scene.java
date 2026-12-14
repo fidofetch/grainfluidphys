@@ -1,6 +1,6 @@
 package gfp.scene;
 
-import gfp.sdf.SdfGrid;
+import gfp.sdf.Field;
 import gfp.sim.Particles;
 import gfp.sim.SimParams;
 
@@ -16,7 +16,7 @@ import java.util.Map;
 public final class Scene {
     public final String name;
     public final String description;
-    public final SdfGrid world;
+    public final Field world;
     public final Particles particles;
     public final SimParams params;
     public final float duration;
@@ -30,7 +30,7 @@ public final class Scene {
     /** Scene-specific status for the window title. */
     public java.util.function.Supplier<String> status;
 
-    Scene(String name, String description, SdfGrid world, Particles particles, SimParams params, float duration) {
+    Scene(String name, String description, Field world, Particles particles, SimParams params, float duration) {
         this.name = name; this.description = description; this.world = world;
         this.particles = particles; this.params = params; this.duration = duration;
     }
