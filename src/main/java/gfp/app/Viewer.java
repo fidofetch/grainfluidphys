@@ -22,8 +22,9 @@ import static org.lwjgl.opengl.GL45C.*;
 /**
  * Interactive viewer: the SDF world is ray-marched from a 3D texture, particles are drawn as sphere sprites.
  *
- * Keys: 1-4 scene, TAB cycle solver (A, C, CG = C on the GPU), SPACE pause, E fire next scene event (dig the cave shaft),
- * R reset, D dig at the look point, mouse drag to orbit, wheel to zoom.
+ * Keys: 1-9 scene (8 float, 9 voxel), TAB cycle solver (A, C, CG = C on the GPU), SPACE pause, E fire next scene event,
+ * R reset, D dig / B build at the look point, arrows move the look point, PageUp / PageDown jump between a scene's
+ * stations, C cutaway through the look point (see caves), mouse drag to orbit, wheel to zoom.
  * Basin scene (7): W pour 5 m³ into the first pocket, K toggle rain, X see water through the ground.
  * Args: [scene] [A|C|CG] [scale]
  */
@@ -39,7 +40,8 @@ public final class Viewer {
     private float scale = 1f;
     private Scene scene;
     private ActiveSolver solver;
-    private boolean paused, xray;
+    private boolean paused, xray, cutaway;
+    private int view = -1;
     private float[] basinPts = new float[3 * 4096];
     private final int[] basinCount = new int[1];
     private float simTime;
@@ -86,8 +88,10 @@ public final class Viewer {
             draw();
             if (solver != null) {
                 ActiveSolver.Stats st = solver.stats();
-                glfwSetWindowTitle(win, String.format(Locale.ROOT, "%s | %s | %d particles | %.1f ms/frame | %d substeps | t=%.2f s%s",
-                        scene.name, solver.name(), solver.particles().count, st.frameMillis, st.substeps, simTime, paused ? " | paused" : ""));
+                int count = solver instanceof gfp.sim.gpu.GpuPbdSolver g ? g.count() : solver.particles().count;
+                glfwSetWindowTitle(win, String.format(Locale.ROOT, "%s | %s | %d particles | %.1f ms/frame | %d substeps | t=%.2f s%s%s%s",
+                        scene.name, solver.name(), count, st.frameMillis, st.substeps, simTime,
+                        view >= 0 ? " | " + scene.viewNames.get(view) : "", cutaway ? " | cutaway" : "", paused ? " | paused" : ""));
             } else {
                 glfwSetWindowTitle(win, String.format(Locale.ROOT, "%s | %s | t=%.1f s%s%s", scene.name,
                         scene.status != null ? scene.status.get() : "", simTime, xray ? " | x-ray" : "", paused ? " | paused" : ""));
@@ -110,14 +114,37 @@ public final class Viewer {
         Field w = scene.world;
         tx = (w.minX() + w.maxX()) / 2; ty = scene.basins != null ? 4f : 1.5f; tz = (w.minZ() + w.maxZ()) / 2;
         dist = Math.max(w.maxX() - w.minX(), w.maxZ() - w.minZ()) * 1.3f;
+        view = -1;
+        if (!scene.views.isEmpty()) jump(0);
         if (field != null) field.dispose();
         field = GpuField.of(w);
         if (sdfProg != 0) glDeleteProgram(sdfProg);
         sdfProg = program(Shaders.FULLSCREEN_VS, Shaders.SDF_FS.replace("#FIELD#", field.glsl()));
     }
 
+    private void jump(int v) {
+        int n = scene.views.size();
+        view = ((v % n) + n) % n;
+        float[] q = scene.views.get(view);
+        tx = q[0]; ty = q[1]; tz = q[2]; dist = q[3];
+        System.out.println("view: " + scene.viewNames.get(view));
+    }
+
     private void installInput() {
         glfwSetKeyCallback(win, (w, key, sc, action, mods) -> {
+            if (action == GLFW_PRESS || action == GLFW_REPEAT) {
+                float step = Math.max(0.2f, dist * 0.03f);
+                float fx = -(float) Math.sin(yaw), fz = -(float) Math.cos(yaw);   // horizontal forward
+                switch (key) {
+                    case GLFW_KEY_UP -> { tx += fx * step; tz += fz * step; }
+                    case GLFW_KEY_DOWN -> { tx -= fx * step; tz -= fz * step; }
+                    case GLFW_KEY_LEFT -> { tx += fz * step; tz -= fx * step; }
+                    case GLFW_KEY_RIGHT -> { tx -= fz * step; tz += fx * step; }
+                    case GLFW_KEY_HOME -> ty += step;
+                    case GLFW_KEY_END -> ty -= step;
+                    default -> {}
+                }
+            }
             if (action != GLFW_PRESS) return;
             switch (key) {
                 case GLFW_KEY_ESCAPE -> glfwSetWindowShouldClose(w, true);
@@ -126,6 +153,12 @@ public final class Viewer {
                 case GLFW_KEY_R -> load();
                 case GLFW_KEY_E -> { String e = scene.fireNextEvent(); if (e != null) System.out.println("event: " + e); }
                 case GLFW_KEY_D -> scene.world.carve(gfp.sdf.SdfFn.sphere(tx, ty, tz, 0.6f));
+                case GLFW_KEY_B -> scene.world.build(gfp.sdf.SdfFn.sphere(tx, ty, tz, 0.6f));
+                case GLFW_KEY_C -> cutaway = !cutaway;
+                case GLFW_KEY_PAGE_UP -> { if (!scene.views.isEmpty()) jump(view + 1); }
+                case GLFW_KEY_PAGE_DOWN -> { if (!scene.views.isEmpty()) jump(view - 1); }
+                case GLFW_KEY_8 -> { sceneName = "float"; load(); }
+                case GLFW_KEY_9 -> { sceneName = "voxel"; load(); }
                 case GLFW_KEY_W -> Scenes.pourRequest += 5;
                 case GLFW_KEY_K -> Scenes.rain = !Scenes.rain;
                 case GLFW_KEY_X -> xray = !xray;
@@ -183,18 +216,38 @@ public final class Viewer {
         glUniform3f(glGetUniformLocation(sdfProg, "uEye"), eye[0], eye[1], eye[2]);
         glUniform3f(glGetUniformLocation(sdfProg, "uOrigin"), w.minX(), w.minY(), w.minZ());
         glUniform3f(glGetUniformLocation(sdfProg, "uSize"), w.maxX() - w.minX(), w.maxY() - w.minY(), w.maxZ() - w.minZ());
+        glUniform1f(glGetUniformLocation(sdfProg, "uBrick"), w instanceof gfp.world.BrickSdf ? gfp.world.BrickSdf.CELLS * w.spacing() : 0f);
+        glUniform4f(glGetUniformLocation(sdfProg, "uCut"), tx, ty, tz, cutaway ? 1 : 0);
+        glUniform3f(glGetUniformLocation(sdfProg, "uFwd"), tx - eye[0], ty - eye[1], tz - eye[2]);
         glBindVertexArray(vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         if (scene.basins != null) drawBasins(vp, view, fov);
         if (solver == null) return;
+        if (solver instanceof gfp.sim.gpu.GpuPbdSolver g) {
+            // draw straight from the solver's position buffer: no copy back to the CPU
+            glVertexArrayVertexBuffer(vao, 0, g.positionBuffer(), 0, 16);
+            glEnableVertexArrayAttrib(vao, 0);
+            glVertexArrayAttribFormat(vao, 0, 4, GL_FLOAT, false, 0);
+            glVertexArrayAttribBinding(vao, 0, 0);
+            glUseProgram(partProg);
+            glUniformMatrix4fv(glGetUniformLocation(partProg, "uViewProj"), false, vp);
+            glUniformMatrix4fv(glGetUniformLocation(partProg, "uView"), false, view);
+            glUniform1f(glGetUniformLocation(partProg, "uRadius"), scene.params.spacing() * 0.6f);
+            glUniform1f(glGetUniformLocation(partProg, "uScale"), height / (2f * (float) Math.tan(fov / 2)));
+            glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+            glDrawArrays(GL_POINTS, 0, g.count());
+            glDisableVertexArrayAttrib(vao, 0);
+            return;
+        }
         // particles
         Particles p = solver.particles();
         if (partBuf == null || partBuf.capacity() < p.count * 4) partBuf = BufferUtils.createFloatBuffer(Math.max(1024, p.count * 8));
         partBuf.clear();
         for (int i = 0; i < p.count; i++) {
             float m = p.mat[i];
-            if (m == Particles.SAND && isWet(i)) m = 2;
+            if (m == Particles.SAND && isWet(i)) m = 1.25f;
+            else if (m == Particles.BODY) m = 2 + p.body[i];
             partBuf.put(p.x[i]).put(p.y[i]).put(p.z[i]).put(m);
         }
         partBuf.flip();

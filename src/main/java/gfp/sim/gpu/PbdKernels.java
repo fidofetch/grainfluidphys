@@ -280,7 +280,10 @@ final class PbdKernels {
             }
             """);
 
-    /** Pre-stabilisation: sand overlap at the start of the step, projected out of x and x*. Writes delta. */
+    /**
+     * Pre-stabilisation: sand overlap at the start of the step, projected out of x and x*. Writes the moved
+     * positions to posT and predT (free at this point) and the host swaps them in, so no apply pass is needed.
+     */
     static final String STABILIZE = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
@@ -306,16 +309,9 @@ final class PbdKernels {
                         if (phi < 0.0) a -= phi * n;
                     }
                 }
-                delta[i] = vec4(a, 0);
-            }
-            """);
-
-    static final String STABILIZE_APPLY = kernel("""
-            void main() {
-                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                vec3 a = delta[i].xyz;
-                pos[i].xyz += a;
-                pred[i].xyz += a;
+                vec4 x0 = pos[i], p0 = pred[i];
+                posT[i] = vec4(x0.xyz + a, x0.w);
+                predT[i] = vec4(p0.xyz + a, p0.w);
             }
             """);
 
@@ -367,6 +363,7 @@ final class PbdKernels {
                 }
                 if (!sandI && !bodyI) {
                     float li = lamRho[i].x;
+                    vec3 ac = vec3(0);   // hard contact with bodies, so pressure cannot push water through a thin wall
                     for (uint k = 0u; k < c; k++) {
                         uint j = nbr[k * N + i];
                         vec3 d = xi - pred[j].xyz;
@@ -374,11 +371,17 @@ final class PbdKernels {
                         if (r < 1e-9) continue;
                         float ratio = poly6(r2) / k2.y;
                         float scorr = -k2.z * ratio * ratio * ratio * ratio;
-                        float lj = isSand(j) ? 0.0 : lamRho[j].x;
+                        float wj = pos[j].w;
+                        float lj = (wj > 0.5 && wj < 1.5) ? 0.0 : lamRho[j].x;
                         a += (li + lj + scorr) * spikyGrad(r) / (r * k1.z) * d;
+                        if (wj > 1.5 && r < 0.9 * SPACING) {
+                            float invMJ = bodies[bodyOf(j)].m.x;
+                            ac += (0.9 * SPACING - r) / (1.0 + invMJ) / r * d;
+                        }
                     }
                     float lim = 0.5 * SPACING, l = length(a);
                     if (l > lim) a *= lim / l;
+                    a += ac;
                 } else {
                     uint cnt = 0u;
                     vec3 ap = vec3(0);   // water pressure on a body particle (not averaged with contacts)
@@ -399,7 +402,6 @@ final class PbdKernels {
                             float ratio = poly6(r * r) / k2.y;
                             float scorr = -k2.z * ratio * ratio * ratio * ratio;   // the same pair term water gets, so momentum balances
                             ap += invMI * (lamRho[i].x + lamRho[j].x + scorr) * spikyGrad(r) / (r * k1.z) * d;
-                            continue;
                         }
                         vec3 n = d / r;
                         float rest = jWater ? 0.9 * SPACING : SPACING;
@@ -589,4 +591,17 @@ final class PbdKernels {
                 }
             }
             """;
+
+    /**
+     * Wakes sleeping grains inside a box (an edit's bound plus a margin): a dig or build changes what holds them
+     * up, and a sleeping grain would otherwise hang over a hole until something moving touched it.
+     */
+    static final String WAKE_BOX = kernel("""
+            uniform vec3 uMin, uMax;
+            void main() {
+                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                vec3 x = pos[i].xyz;
+                if (isSand(i) && all(greaterThanEqual(x, uMin)) && all(lessThanEqual(x, uMax))) vel[i].w = 0.0;
+            }
+            """);
 }

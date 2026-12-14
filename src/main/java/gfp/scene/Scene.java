@@ -94,6 +94,11 @@ public final class Scene {
     /** A measure taken every check interval; the largest value is kept. */
     Scene monitor(String name, Metric m) { monitors.add(new Monitor(name, m)); return this; }
 
+    /** Named camera spots for the viewer (PageUp / PageDown): x, y, z of the target and the distance. */
+    public final List<String> viewNames = new ArrayList<>();
+    public final List<float[]> views = new ArrayList<>();
+    Scene view(String name, float x, float y, float z, float dist) { viewNames.add(name); views.add(new float[]{x, y, z, dist}); return this; }
+
     public boolean hasBodies() { return !particles.bodies.isEmpty(); }
 
     /**

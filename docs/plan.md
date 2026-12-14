@@ -29,5 +29,7 @@ far-field cells, not particles.
    and a mass-conserving handoff at the 100 m edge.
 5. **Coupling and effects:** two-way rigid-body coupling, breaking waves near the player, waterfall emitters
    at spill points.
+5b. **Voxel-world test bench** (built 2026-12-14, docs/testbench.md): the engine's brick layout, radial gravity, a
+   100 m zone with a station per required feature, rigid bodies and emitters. Results run 10.
 6. **Benchmarks on Pick's PC** at the 100 m budget, then the path decision and packaging for the engine
    (an explainer in the engine's style, `SdfField` adapter, `World.edit` for settled material).

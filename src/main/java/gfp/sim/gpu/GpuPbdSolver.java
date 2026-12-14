@@ -33,7 +33,7 @@ public final class GpuPbdSolver implements ActiveSolver {
     private int ubo;
     private final int[] ssbo = new int[22];
     private int pPredictCount, pScanLocal, pScanBlocks, pScanAdd, pScatter, pNbr,
-            pReorder, pStab, pStabApply, pLambda, pCorrectApply, pXsphFinish, pStats, pShape;
+            pReorder, pStab, pLambda, pCorrectApply, pXsphFinish, pStats, pShape;
     /** CPU copy of the particles is stale (the GPU has stepped since the last readback). */
     private boolean cpuStale;
     private FloatBuffer readPart;
@@ -44,6 +44,8 @@ public final class GpuPbdSolver implements ActiveSolver {
     private int nb, bodyParticles;
     private int[] bodyFirst;
     private float simTime;
+    private int pWake;
+    private final java.util.List<float[]> wakeBoxes = new java.util.concurrent.CopyOnWriteArrayList<>();
     private FloatBuffer bodyRead;
     private float rho0;
     private float[] uniforms = new float[40];
@@ -63,12 +65,17 @@ public final class GpuPbdSolver implements ActiveSolver {
         pReorder = compile(PbdKernels.REORDER);
         pNbr = compile(PbdKernels.NEIGHBOURS);
         pStab = compile(PbdKernels.STABILIZE);
-        pStabApply = compile(PbdKernels.STABILIZE_APPLY);
         pLambda = compile(PbdKernels.LAMBDA);
         pCorrectApply = compile(PbdKernels.CORRECT_APPLY);
         pXsphFinish = compile(PbdKernels.XSPH_FINISH);
         pStats = compile(PbdKernels.STATS);
         pShape = compile(PbdKernels.SHAPE_MATCH);
+        pWake = compile(PbdKernels.WAKE_BOX);
+        world.addEditListener((shape, carve) -> {
+            float m = 2 * prm.spacing();
+            if (shape instanceof gfp.sdf.Shape b) wakeBoxes.add(new float[]{b.minX() - m, b.minY() - m, b.minZ() - m, b.maxX() + m, b.maxY() + m, b.maxZ() + m});
+            else wakeBoxes.add(new float[]{-1e30f, -1e30f, -1e30f, 1e30f, 1e30f, 1e30f});
+        });
         initBodies();
 
         ubo = glCreateBuffers();
@@ -298,6 +305,14 @@ public final class GpuPbdSolver implements ActiveSolver {
         float dt = frameDt / sub;
         lastDt = dt;
         uploadUniforms(dt);
+        for (float[] b : wakeBoxes) {
+            glUseProgram(pWake);
+            glUniform3f(glGetUniformLocation(pWake, "uMin"), b[0], b[1], b[2]);
+            glUniform3f(glGetUniformLocation(pWake, "uMax"), b[3], b[4], b[5]);
+            if (n > 0) glDispatchCompute((n + PbdKernels.WG - 1) / PbdKernels.WG, 1, 1);
+            barrier();
+            wakeBoxes.remove(b);
+        }
         glBeginQuery(GL_TIME_ELAPSED, timerQuery);
         for (int s = 0; s < sub; s++) {
             if (nb > 0) uploadTargets(simTime + (s + 1) * dt);
@@ -354,7 +369,7 @@ public final class GpuPbdSolver implements ActiveSolver {
         swap(17, 18);
         run(pNbr, n);
         stage(2);
-        for (int it = 0; it < 2; it++) { run(pStab, n); run(pStabApply, n); }
+        for (int it = 0; it < 2; it++) { run(pStab, n); swap(0, 13); swap(2, 15); }
         stage(3);
         for (int it = 0; it < prm.pbdIterations; it++) {
             run(pLambda, n);
