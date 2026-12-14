@@ -133,6 +133,7 @@ public final class Bench {
         Arrays.sort(timed);
         double avg = Arrays.stream(timed).average().orElse(0);
         double p95 = timed.length == 0 ? 0 : timed[(int) (0.95 * (timed.length - 1))];
+        s.particles();   // final copy back from the GPU before it is released
         if (s instanceof gfp.sim.gpu.GpuPbdSolver g) {
             if (Boolean.getBoolean("gfp.profile")) {
                 double[] st = g.stageMillis();

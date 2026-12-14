@@ -109,31 +109,49 @@ final class PbdKernels {
             float shockShare(uint i, uint j) { return 1.0 / (1.0 + exp(k4.z * (pred[j].w - pred[i].w))); }
             """;
 
+    private static final java.util.regex.Pattern BUFFER_DECL =
+            java.util.regex.Pattern.compile("(?m)^\\s*layout\\(std430, binding = \\d+\\) buffer \\w+\\s*\\{\\s*\\w+ (\\w+)\\[\\];\\s*\\};.*$\\n?");
+
+    /**
+     * Drops storage-buffer declarations a kernel never uses: some drivers count every declared block against
+     * the limit of 16 per compute shader (Mesa does), and the header declares more than that.
+     */
+    static String prune(String src) {
+        java.util.regex.Matcher m = BUFFER_DECL.matcher(src);
+        StringBuilder out = new StringBuilder();
+        while (m.find()) {
+            String name = m.group(1);
+            String rest = src.substring(0, m.start()) + src.substring(m.end());
+            boolean used = java.util.regex.Pattern.compile("\\b" + name + "\\[").matcher(rest).find();
+            m.appendReplacement(out, used ? java.util.regex.Matcher.quoteReplacement(m.group()) : "");
+        }
+        m.appendTail(out);
+        return out.toString();
+    }
+
     private static String kernel(String body) {
         return HEADER + "layout(local_size_x = " + WG + ") in;\n" + body;
     }
 
-    /** v += g dt, predicted position, shock scale. */
-    static final String PREDICT = kernel("""
+    /**
+     * v += g dt, predicted position, shock scale; then the particle's hash slot (counting sort, first pass).
+     * Also clears the wet flag, which NEIGHBOURS sets from both sides of a sand-water pair.
+     */
+    static final String PREDICT_COUNT = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
                 vec3 x = pos[i].xyz;
-                if (isSand(i) && asleep(i)) { vel[i].xyz = vec3(0); pred[i] = vec4(x, dot(x - sdfOrigin.xyz, upDir(x))); return; }
-                vec3 v = vel[i].xyz + DT * gravityAt(x);
-                vel[i].xyz = v;
-                // height relative to the SDF origin; only differences between neighbours matter
-                pred[i] = vec4(x + DT * v, dot(x - sdfOrigin.xyz, upDir(x)));
-            }
-            """);
-
-    static final String CLEAR_CELLS = kernel("""
-            void main() { uint h = gl_GlobalInvocationID.x; if (h < TABLE) cellCount[h] = 0u; }
-            """);
-
-    static final String COUNT = kernel("""
-            void main() {
-                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                uint h = hashCell(cellOf(pred[i].xyz));
+                vec4 pr;
+                if (isSand(i) && asleep(i)) { vel[i].xyz = vec3(0); pr = vec4(x, dot(x - sdfOrigin.xyz, upDir(x))); }
+                else {
+                    vec3 v = vel[i].xyz + DT * gravityAt(x);
+                    vel[i].xyz = v;
+                    // height relative to the SDF origin; only differences between neighbours matter
+                    pr = vec4(x + DT * v, dot(x - sdfOrigin.xyz, upDir(x)));
+                }
+                pred[i] = pr;
+                flags[i] = 0u;
+                uint h = hashCell(cellOf(pr.xyz));
                 uint off = atomicAdd(cellCount[h], 1u);
                 pHash[i] = uvec2(h, off);
             }
@@ -219,17 +237,24 @@ final class PbdKernels {
             }
             """);
 
-    /** Neighbour lists within the kernel radius, from predicted positions; also marks wet sand. */
+    /**
+     * Neighbour lists within the kernel radius, from predicted positions. A sleeping grain needs no list (its
+     * own corrections are zero; it is still in the lists of the particles around it), so it skips the search.
+     * What the search used to find for it comes from the other side of each pair: a mover touching it wakes it,
+     * and water near it marks it wet. Both relations are symmetric, so the result is the same as before.
+     */
     static final String NEIGHBOURS = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                bool sandI = isSand(i);
+                if (sandI && asleep(i)) { nbrCount[i] = 0u; return; }
                 vec3 xi = pred[i].xyz;
                 ivec3 ci = cellOf(xi);
                 uint count = 0u;
-                bool sandI = isSand(i), wet = false, disturbed = false;
-                bool sleeping = sandI && asleep(i);
-                float wake2 = 4.0 * k4.x * k4.x;
-                float r2max = KH * KH;
+                bool wet = false;
+                vec3 vi = vel[i].xyz;
+                bool mover = dot(vi, vi) > 4.0 * k4.x * k4.x;   // fast enough to wake a sleeping grain it touches
+                float r2max = KH * KH, touch2 = SPACING * SPACING;
                 for (int dz = -1; dz <= 1; dz++)
                 for (int dy = -1; dy <= 1; dy++)
                 for (int dx = -1; dx <= 1; dx++) {
@@ -242,20 +267,18 @@ final class PbdKernels {
                         vec3 xj = pred[j].xyz;
                         if (cellOf(xj) != q) continue;
                         vec3 d = xj - xi;
-                        if (dot(d, d) < r2max && count < CAP) {
+                        float r2 = dot(d, d);
+                        if (r2 < r2max && count < CAP) {
                             nbr[count * N + i] = j; count++;
-                            if (sandI && !isSand(j)) wet = true;
-                            // a sleeping particle wakes when something moving touches it
-                            if (sleeping && dot(d, d) < SPACING * SPACING) {
-                                vec3 vj = vel[j].xyz;
-                                if (dot(vj, vj) > wake2) disturbed = true;
-                            }
+                            bool sandJ = isSand(j);
+                            if (sandI && !sandJ) wet = true;
+                            if (!sandI && sandJ) atomicOr(flags[j], 1u);
+                            if (mover && sandJ && r2 < touch2 && asleep(j)) vel[j].w = 0.0;
                         }
                     }
                 }
                 nbrCount[i] = count;
-                flags[i] = wet ? 1u : 0u;
-                if (disturbed) vel[i].w = 0.0;
+                if (wet) atomicOr(flags[i], 1u);
             }
             """);
 
@@ -323,9 +346,15 @@ final class PbdKernels {
             }
             """);
 
-    static final String CORRECT = kernel("""
+    /**
+     * One Jacobi pass: density (water) or contact and friction (sand) corrections, then collision with the
+     * world SDF, as one kernel. It reads pred and writes the new prediction to delta, and the host swaps the two
+     * buffers, so the separate apply pass and its read and write of every particle are gone.
+     */
+    static final String CORRECT_APPLY = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
+                if (isSand(i) && asleep(i)) { delta[i] = vec4(pos[i].xyz, pred[i].w); return; }
                 vec3 xi = pred[i].xyz;
                 vec3 a = vec3(0);
                 uint c = nbrCount[i];
@@ -343,8 +372,6 @@ final class PbdKernels {
                     }
                     float lim = 0.5 * SPACING, l = length(a);
                     if (l > lim) a *= lim / l;
-                } else if (asleep(i)) {
-                    a = vec3(0);
                 } else {
                     uint cnt = 0u;
                     bool wetI = (flags[i] & 1u) != 0u;
@@ -380,16 +407,8 @@ final class PbdKernels {
                     }
                     a *= cnt > 0u ? min(1.0, 1.5 / float(cnt)) : 0.0;
                 }
-                delta[i] = vec4(a, 0);
-            }
-            """);
-
-    /** Applies corrections, then collision with the world SDF (Coulomb friction for sand). */
-    static final String APPLY = kernel("""
-            void main() {
-                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                if (isSand(i) && asleep(i)) { pred[i].xyz = pos[i].xyz; return; }
-                vec3 x = pred[i].xyz + delta[i].xyz;
+                // collision with the world SDF (Coulomb friction for sand)
+                vec3 x = xi + a;
                 float f = sdf(x);
                 if (f < RADIUS * 4.0) {
                     vec3 n; float gm = sdfGrad(x, n);
@@ -405,52 +424,72 @@ final class PbdKernels {
                         }
                     }
                 }
-                pred[i].xyz = x;
+                delta[i] = vec4(x, pred[i].w);   // the new prediction; the host swaps pred and delta after each pass
             }
             """);
 
-    static final String VELOCITY = kernel("""
+    /**
+     * Velocity from the step, XSPH viscosity for water, sleeping for slow sand, and x = x*, as one kernel.
+     * Neighbour velocities are (pred - pos) / dt computed on the fly, and the new position goes to posT (the
+     * host swaps pos and posT), so no thread overwrites what another still reads.
+     */
+    static final String XSPH_FINISH = kernel("""
             void main() {
                 uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                vel[i].xyz = (pred[i].xyz - pos[i].xyz) / DT;
-            }
-            """);
-
-    /** XSPH viscosity for water into delta (scratch velocity). */
-    static final String XSPH = kernel("""
-            void main() {
-                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                vec3 v = vel[i].xyz;
-                if (!isSand(i)) {
-                    vec3 xi = pred[i].xyz, acc = vec3(0);
+                vec3 xi = pred[i].xyz, x0 = pos[i].xyz;
+                vec3 v = (xi - x0) / DT;
+                bool sandI = isSand(i);
+                if (!sandI) {
+                    vec3 acc = vec3(0);
                     uint c = nbrCount[i];
                     for (uint k = 0u; k < c; k++) {
                         uint j = nbr[k * N + i];
                         if (isSand(j)) continue;
-                        vec3 d = xi - pred[j].xyz;
-                        acc += (vel[j].xyz - v) * (poly6(dot(d, d)) / k2.x);
+                        vec3 pj = pred[j].xyz;
+                        vec3 d = xi - pj;
+                        acc += ((pj - pos[j].xyz) / DT - v) * (poly6(dot(d, d)) / k2.x);
                     }
                     v += 0.02 * acc;
                 }
-                delta[i] = vec4(v, 0);
-            }
-            """);
-
-    /** Velocity from XSPH, sleeping for slow sand, and x = x*. */
-    static final String FINISH = kernel("""
-            void main() {
-                uint i = gl_GlobalInvocationID.x; if (i >= N) return;
-                vec3 v = delta[i].xyz;
                 float slow = vel[i].w;
-                vec3 x = pred[i].xyz;
-                if (isSand(i)) {
+                vec3 x = xi;
+                if (sandI) {
                     // slow counts on past the sleep threshold: it is also the rest time the resting tier reads
                     if (dot(v, v) >= k4.x * k4.x) slow = 0.0;
                     else if (slow < k4.y) slow += 1.0;
-                    else { v = vec3(0); x = pos[i].xyz; slow = min(slow + 1.0, 1e7); }
+                    else { v = vec3(0); x = x0; slow = min(slow + 1.0, 1e7); }
                 }
                 vel[i] = vec4(v, slow);
-                pos[i].xyz = x;
+                posT[i] = vec4(x, pos[i].w);
             }
             """);
+
+    /**
+     * Per-workgroup frame statistics, so the host reads a few kilobytes instead of every particle:
+     * x = max speed squared, y = sum of water compression (rho / rho0, at least 1, for water above 0.9 rho0),
+     * z = count of that water.
+     */
+    static final String STATS = HEADER + """
+            layout(local_size_x = 128) in;
+            layout(std430, binding = 16) buffer Part { vec4 part[]; };
+            shared vec3 red[128];
+            void main() {
+                uint i = gl_GlobalInvocationID.x, lid = gl_LocalInvocationID.x;
+                vec3 r = vec3(0);
+                if (i < N) {
+                    vec3 v = vel[i].xyz;
+                    r.x = dot(v, v);
+                    if (isnan(r.x) || isinf(r.x)) r.x = 1e30;
+                    float rho = lamRho[i].y;
+                    if (!isSand(i) && rho > 0.9 * k1.z) { r.y = max(rho / k1.z, 1.0); r.z = 1.0; }
+                }
+                red[lid] = r;
+                barrier();
+                for (uint o = 64u; o > 0u; o >>= 1) {
+                    if (lid < o) { vec3 a = red[lid], b = red[lid + o]; red[lid] = vec3(max(a.x, b.x), a.y + b.y, a.z + b.z); }
+                    barrier();
+                }
+                if (lid == 0u) part[gl_WorkGroupID.x] = vec4(red[0], 0);
+            }
+            """;
 }
